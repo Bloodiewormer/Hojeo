@@ -1239,11 +1239,15 @@ impl Catalog {
             user_assigned: i64,
             similarity: Option<f64>,
             embedding: Option<Vec<u8>>,
+            src_side: Option<f64>,
+            human_margin: Option<f64>,
+            embed_version: i64,
             used: bool,
         }
         let mut prev_faces: Vec<PrevFace> = {
             let mut prev_stmt = tx.prepare_cached(
-                "SELECT x1, y1, x2, y2, person_id, user_assigned, similarity, embedding
+                "SELECT x1, y1, x2, y2, person_id, user_assigned, similarity, embedding,
+                        src_side, human_margin, embed_version
                  FROM asset_face
                  WHERE asset_id = ?1",
             )?;
@@ -1259,6 +1263,9 @@ impl Catalog {
                     user_assigned: r.get(5)?,
                     similarity: r.get(6)?,
                     embedding: r.get(7)?,
+                    src_side: r.get(8)?,
+                    human_margin: r.get(9)?,
+                    embed_version: r.get(10)?,
                     used: false,
                 })
             })?;
@@ -1270,8 +1277,9 @@ impl Catalog {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO asset_face
                      (asset_id, face_idx, x1, y1, x2, y2, score, landmarks,
-                      person_id, user_assigned, similarity, embedding)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                      person_id, user_assigned, similarity, embedding,
+                      src_side, human_margin, embed_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for (idx, face) in faces.iter().enumerate() {
                 let lm_str = encode_landmarks(&face.landmarks);
@@ -1284,19 +1292,11 @@ impl Catalog {
                     .max_by(|a, b| a.1.total_cmp(&b.1))
                     .map(|(i, _)| i);
 
-                let (person_id, user_assigned, similarity, face_emb) = if let Some(mi) = matched_idx
-                {
-                    let prev = &mut prev_faces[mi];
-                    prev.used = true;
-                    (
-                        prev.person_id,
-                        prev.user_assigned,
-                        prev.similarity,
-                        prev.embedding.as_deref(),
-                    )
-                } else {
-                    (None, 0, None, None)
-                };
+                if let Some(mi) = matched_idx {
+                    prev_faces[mi].used = true;
+                }
+                // What grouping knows about the face stays with it.
+                let prev = matched_idx.map(|mi| &prev_faces[mi]);
 
                 stmt.execute(params![
                     asset.0,
@@ -1307,10 +1307,13 @@ impl Catalog {
                     f64::from(face.bbox[3]),
                     f64::from(face.score.clamp(0.0, 1.0)),
                     lm_str,
-                    person_id,
-                    user_assigned,
-                    similarity,
-                    face_emb,
+                    prev.and_then(|p| p.person_id),
+                    prev.map_or(0, |p| p.user_assigned),
+                    prev.and_then(|p| p.similarity),
+                    prev.and_then(|p| p.embedding.as_deref()),
+                    prev.and_then(|p| p.src_side),
+                    prev.and_then(|p| p.human_margin),
+                    prev.map_or(1, |p| p.embed_version),
                 ])?;
             }
         }

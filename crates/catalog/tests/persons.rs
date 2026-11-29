@@ -1221,6 +1221,46 @@ fn regrouping_only_clears_faces_that_grouping_will_take_again() {
 }
 
 #[test]
+fn faces_too_small_or_not_human_wait_ungrouped_until_the_limits_allow_them() {
+    let mut s = setup(&[("a.jpg", b"1")]);
+    let faces = faces_in_one_photo(&mut s, "a.jpg", 4);
+    let e = unit_vector_128(0);
+    let small = catalog::FACE_MIN_SRC_SIDE_PX - 1.0;
+    let large = catalog::FACE_MIN_SRC_SIDE_PX;
+    let not_human = catalog::HUMAN_MIN_MARGIN - 0.01;
+    for (face, side, margin, waits) in [
+        (faces[0], small, Some(0.1), false),
+        (faces[1], large, Some(not_human), false),
+        (faces[2], large, Some(catalog::HUMAN_MIN_MARGIN), true),
+        // Not checked: SigLIP 2 was not there.
+        (faces[3], large, None, true),
+    ] {
+        let stored = s.cat.store_face_embedding(face, &e, side, margin).unwrap();
+        assert_eq!(stored, waits, "face {face}");
+    }
+    let pending: Vec<i64> = s
+        .cat
+        .ungrouped_face_embeddings()
+        .unwrap()
+        .iter()
+        .map(|f| f.0)
+        .collect();
+    assert_eq!(pending, faces[2..]);
+    assert!(!s.cat.has_outdated_face_embeddings().unwrap());
+
+    // Re-analyzing the photo keeps what was read from each face.
+    faces_in_one_photo(&mut s, "a.jpg", 4);
+    assert_eq!(s.cat.ungrouped_face_embeddings().unwrap().len(), 2);
+    assert!(!s.cat.has_outdated_face_embeddings().unwrap());
+    assert!(
+        s.cat
+            .assets_with_faces_needing_embeddings()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn same_person_candidate_stays_fast_with_thousands_of_persons() {
     let s = setup(&[("a.jpg", b"1")]);
     // Pseudo-random unit vectors: no two reach the minimum, so every pair is compared.
