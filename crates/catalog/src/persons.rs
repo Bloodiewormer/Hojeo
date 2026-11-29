@@ -12,8 +12,8 @@ pub const SFACE_SIMILARITY_THRESHOLD: f32 = 0.5;
 
 /// Measured on 804 faces of a real sample (docs/vision.md): below this score or size, or in
 /// manga and illustrations, YuNet finds drawn or blurred faces that SFace cannot tell apart.
-pub const GROUP_MIN_SCORE: f32 = 0.9;
-pub const GROUP_MIN_SIDE_PX: f32 = 40.0;
+pub const GROUP_MIN_SCORE: f32 = 0.8;
+pub const GROUP_MIN_SIDE_PX: f32 = 30.0;
 
 /// Whether a detected face is clear enough to recognise a person from it.
 pub fn is_groupable_face(score: f32, bbox: [f32; 4]) -> bool {
