@@ -116,7 +116,6 @@ pub struct PhotosortApp {
     near_dupes_worker: Option<NearDupesWorker>,
     face_group_worker: Option<FaceGroupWorker>,
     /// The running grouping redoes outdated faces, which deletes persons.
-    face_upgrade_running: bool,
     status_notice: Option<String>,
     banner_error: Option<String>,
 
@@ -280,7 +279,6 @@ impl PhotosortApp {
             vision_rank_worker: None,
             near_dupes_worker: None,
             face_group_worker: None,
-            face_upgrade_running: false,
             status_notice: None,
             banner_error,
             thumb_pool: ThumbPool::new(3, thumbs, Some(Arc::clone(&notify))),
@@ -1022,6 +1020,7 @@ impl PhotosortApp {
             }
         }
 
+        let mut persons_reset = false;
         if let Some(worker) = &self.face_group_worker {
             while let Some(ev) = worker.try_recv() {
                 match ev {
@@ -1065,6 +1064,10 @@ impl PhotosortApp {
                             notice
                         });
                     }
+                    FaceGroupEvent::PersonsReset => {
+                        persons_reset = true;
+                        needs_full_reload = true;
+                    }
                     FaceGroupEvent::Failed(err) => {
                         finished_face_group = true;
                         needs_full_reload = true;
@@ -1074,11 +1077,11 @@ impl PhotosortApp {
             }
         }
 
+        if persons_reset {
+            self.forget_person_ids();
+        }
         if finished_face_group {
             self.stop_face_grouping();
-            if std::mem::take(&mut self.face_upgrade_running) {
-                self.forget_person_ids();
-            }
         }
         if finished_works {
             self.works_worker = None;
@@ -1360,11 +1363,6 @@ impl PhotosortApp {
             };
             Some(dir)
         };
-        self.face_upgrade_running = !stored_only
-            && self
-                .catalog
-                .as_ref()
-                .is_some_and(|c| c.has_outdated_face_embeddings().unwrap_or(false));
         let roots = self.settings.valid_roots();
         match settings::db_dest_path(&self.data_dir, &roots) {
             Ok(db) => {

@@ -808,8 +808,9 @@ impl Catalog {
     /// persons the user has not touched, and drops those embeddings, so a run stopped midway
     /// never groups an old one next to new ones. Their faces stay pending for
     /// [`Catalog::assets_with_faces_needing_embeddings`]. Touched persons and the faces the user
-    /// decided on keep everything until their embedding is replaced.
-    pub fn reset_outdated_face_grouping(&mut self) -> Result<(), CatalogError> {
+    /// decided on keep everything until their embedding is replaced. Returns whether some face
+    /// left its group, in which case persons may have been deleted and their ids reused.
+    pub fn reset_outdated_face_grouping(&mut self) -> Result<bool, CatalogError> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -825,7 +826,7 @@ impl Catalog {
             tidy_untouched_persons(&tx)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// Whether some stored embedding is older than the current version.

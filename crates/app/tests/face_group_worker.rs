@@ -496,3 +496,35 @@ fn the_face_crop_is_a_square_inside_the_image() {
         (100, 100)
     );
 }
+
+#[test]
+fn an_upgrade_that_deletes_persons_tells_the_ui_to_forget_their_ids() {
+    let lib = library(None);
+    grouped_by_an_earlier_version(&lib);
+    let worker = FaceGroupWorker::start_with_loader(
+        lib.db(),
+        || Ok(|_: &image::RgbImage, _: &FaceDetail| read()),
+        None,
+    );
+    let events: Vec<_> = std::iter::from_fn(|| worker.recv().ok()).collect();
+    let reset = events
+        .iter()
+        .position(|e| *e == FaceGroupEvent::PersonsReset)
+        .expect("PersonsReset");
+    // Before any new person can take a deleted id.
+    assert!(
+        events[..reset]
+            .iter()
+            .all(|e| matches!(e, FaceGroupEvent::Progress { done: 0, .. }))
+    );
+    // Nothing left to reset: no second notice.
+    let events: Vec<_> = {
+        let w = FaceGroupWorker::start_with_loader(
+            lib.db(),
+            || Ok(|_: &image::RgbImage, _: &FaceDetail| read()),
+            None,
+        );
+        std::iter::from_fn(|| w.recv().ok()).collect()
+    };
+    assert!(!events.contains(&FaceGroupEvent::PersonsReset));
+}

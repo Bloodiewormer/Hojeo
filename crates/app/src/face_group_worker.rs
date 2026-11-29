@@ -46,6 +46,9 @@ pub enum FaceGroupEvent {
         done: usize,
         total: usize,
     },
+    /// Outdated faces left their groups and emptied persons were deleted: their ids may now be
+    /// given to new persons, so ids remembered from before must be forgotten.
+    PersonsReset,
     Finished {
         stopped: bool,
         total: usize,
@@ -159,15 +162,18 @@ fn load_models(
     let has_siglip = [SIGLIP2_VISION, SIGLIP2_TEXT, SIGLIP2_TOKENIZER]
         .iter()
         .all(|file| models_dir.join(file).is_file());
-    let mut human = match has_siglip {
-        true => Some(HumanCheck::load(models_dir, &options)?),
-        false => None,
-    };
+    // SigLIP 2 is optional here: if it fails to load, faces are grouped without the check.
+    let mut human = has_siglip
+        .then(|| HumanCheck::load(models_dir, &options).ok())
+        .flatten();
     Ok(move |img: &RgbImage, face: &FaceDetail| {
         let embedding = sface.feature(&vision::align_face(img, &face.landmarks))?;
+        let [x1, y1, x2, y2] = face.bbox;
+        // Too small to be grouped anyway: not worth a SigLIP 2 run.
+        let big_enough = (x2 - x1).min(y2 - y1) >= catalog::FACE_MIN_SRC_SIDE_PX;
         let margin = match &mut human {
-            Some(check) => Some(check.margin(&face_crop(img, face.bbox))?),
-            None => None,
+            Some(check) if big_enough => check.margin(&face_crop(img, face.bbox)).ok(),
+            _ => None,
         };
         Ok((embedding, margin))
     })
@@ -269,9 +275,12 @@ where
         read =
             Some(load().map_err(|e| format!("no se pudieron cargar los modelos de rostros: {e}"))?);
         // Only now that the models work: this takes faces out of their groups.
-        if !cancel.load(Ordering::Relaxed) {
-            cat.reset_outdated_face_grouping()
-                .map_err(|e| format!("no se pudieron preparar los rostros: {e}"))?;
+        if !cancel.load(Ordering::Relaxed)
+            && cat
+                .reset_outdated_face_grouping()
+                .map_err(|e| format!("no se pudieron preparar los rostros: {e}"))?
+        {
+            emit(FaceGroupEvent::PersonsReset);
         }
     }
     let mut stored = cat.ungrouped_face_embeddings().map_err(pending_error)?;
