@@ -1937,11 +1937,6 @@ impl PhotosortApp {
                 let work_banner = self.work_order_view.as_ref().map(|(_, name)| name.as_str());
 
                 let mut naming_outcome = None;
-                if let Some((_, faces)) = &self.person_cards.naming {
-                    let thumbs = &self.person_cards.thumbs;
-                    self.request_face_thumbs(faces.iter().filter_map(|f| thumbs.get(&f.asset_id)));
-                }
-
                 let top_banner = if let (Some(cat), Some((candidate, faces))) =
                     (&self.catalog, &self.person_cards.naming)
                 {
@@ -1987,6 +1982,10 @@ impl PhotosortApp {
                     },
                 );
                 // After the gallery: its `set_visible` drops requests for photos off its screen.
+                if let Some((_, faces)) = &self.person_cards.naming {
+                    let thumbs = &self.person_cards.thumbs;
+                    self.request_face_thumbs(faces.iter().filter_map(|f| thumbs.get(&f.asset_id)));
+                }
                 if insp_out.wants_thumb
                     && let Some(e) = &primary_entry
                 {
