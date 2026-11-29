@@ -657,9 +657,12 @@ fn draw_regroup(
                      grupos que no has tocado. Se conservan, con todas sus caras, las personas con \
                      nombre, ocultas, ignoradas, unidas por ti, con caras fijadas a mano o por las \
                      que respondiste «¿Son la misma persona?»; también tus respuestas y las caras \
-                     que quitaste. Pueden recibir caras de los grupos rehechos. Si un grupo con \
-                     nombre mezcla personas, límpialo a mano con «Quitar». Las etiquetas y los \
-                     archivos originales no cambian. Esto no se puede deshacer.",
+                     que quitaste. Pueden recibir caras de los grupos rehechos. Haber usado solo \
+                     «Quitar» no conserva el grupo: una persona sin nombre, que no ocultaste, \
+                     ignoraste ni uniste, sin caras fijadas y sin respuestas, se rehace sola, \
+                     aunque las caras que quitaste siguen fuera. Si un grupo con nombre mezcla \
+                     personas, límpialo a mano con «Quitar». Las etiquetas y los archivos \
+                     originales no cambian. Esto no se puede deshacer.",
                 );
                 ui.add_space(theme::SPACE_XS);
                 ui.horizontal(|ui| {
