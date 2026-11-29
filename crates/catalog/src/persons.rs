@@ -1,8 +1,9 @@
 //! People and incremental face grouping.
 //!
 //! Faces detected by YuNet are incrementally assigned to persons using SFace's 128-dimensional
-//! normalized embeddings and cosine similarity (threshold 0.5). Unassigned faces create new
-//! unnamed persons. User-assigned faces are permanent and never overridden by analysis.
+//! normalized embeddings and cosine similarity: a face joins a person when it is close to the
+//! person's centroid (0.5) and also to most of its faces. Other faces create new unnamed persons.
+//! User-assigned faces are permanent and never overridden by analysis.
 
 use crate::{AssetId, Catalog, CatalogError};
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -28,6 +29,12 @@ const SAME_PERSON_ANCHORS: usize = 20;
 
 /// Maximum number of highest-score face embeddings averaged to build a person's centroid.
 const MAX_CENTROID_FACES: usize = 64;
+
+/// The cosine OpenCV proposes for two SFace embeddings of the same person.
+const MEMBER_SIMILARITY: f32 = 0.363;
+/// Persons whose faces are compared, closest centroids first, so the cost per face stays
+/// O(persons) plus at most this many times [`MAX_CENTROID_FACES`].
+const MAX_CANDIDATES: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PersonId(pub i64);
@@ -102,6 +109,41 @@ pub fn cosine_similarity_128(a: &[f32; 128], b: &[f32; 128]) -> f32 {
         dot += a[i] * b[i];
     }
     dot.clamp(-1.0, 1.0)
+}
+
+/// Whether `embedding` looks like the faces of `person_id` and not only like their average: at
+/// least three in four of the faces behind its centroid must reach [`MEMBER_SIMILARITY`].
+///
+/// The centroid alone chains two similar people: once it sits between them, faces of both pass.
+/// Three in four, not half, because in a group already 60/40 mixed the larger side would pass a
+/// median by itself, while a few hard poses or old photos still do not shut a person out.
+/// Provisional until checked on the sample the user approved (docs/vision.md).
+fn resembles_members(
+    conn: &rusqlite::Connection,
+    person_id: i64,
+    face_id: i64,
+    embedding: &[f32; 128],
+) -> Result<bool, CatalogError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT embedding FROM asset_face
+         WHERE person_id = ?1 AND id <> ?2 AND embedding IS NOT NULL
+         ORDER BY score DESC, id ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![person_id, face_id, MAX_CENTROID_FACES as i64],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    let (mut members, mut alike) = (0usize, 0usize);
+    for row in rows {
+        if let Some(member) = decode_face_embedding(&row?) {
+            members += 1;
+            if cosine_similarity_128(embedding, &member) >= MEMBER_SIMILARITY {
+                alike += 1;
+            }
+        }
+    }
+    Ok(alike * 4 >= members * 3)
 }
 
 /// Recomputes and stores the L2-normalized centroid for a single person using up to
@@ -600,9 +642,10 @@ impl Catalog {
     /// - If `face_id` is user-assigned (`user_assigned == 1`), its person assignment (including an
     ///   explicit removal where `person_id` is `None`) is never changed.
     /// - Otherwise, compares against all existing persons' stored centroids (O(persons), not O(faces)).
-    /// - If maximum similarity >= `threshold`: assigns the face to that person and updates its centroid.
-    /// - If below threshold (or no existing persons): creates a new unnamed person with this embedding
-    ///   as its centroid and assigns the face.
+    /// - Takes the closest centroids with similarity >= `threshold`, at most [`MAX_CANDIDATES`], and
+    ///   assigns the face to the first person whose faces it resembles too (`resembles_members`).
+    /// - If none does: creates a new unnamed person with this embedding as its centroid and
+    ///   assigns the face.
     ///
     /// Saves the embedding on `asset_face`. Returns the assigned `PersonId` (or `None` if the face
     /// was explicitly removed by the user).
@@ -646,7 +689,7 @@ impl Catalog {
         }
 
         // 2. Compare against stored person centroids (O(persons))
-        let mut best_person: Option<(i64, f32)> = None;
+        let mut candidates: Vec<(i64, f32)> = Vec::new();
         {
             let mut stmt =
                 tx.prepare_cached("SELECT id, centroid FROM person WHERE centroid IS NOT NULL")?;
@@ -660,17 +703,17 @@ impl Catalog {
                 if let Some(centroid) = decode_face_embedding(&bytes) {
                     let sim = cosine_similarity_128(embedding, &centroid);
                     if sim >= threshold {
-                        match best_person {
-                            Some((_, best_sim)) if sim > best_sim => {
-                                best_person = Some((pid, sim));
-                            }
-                            None => {
-                                best_person = Some((pid, sim));
-                            }
-                            _ => {}
-                        }
+                        candidates.push((pid, sim));
                     }
                 }
+            }
+        }
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut best_person: Option<(i64, f32)> = None;
+        for (pid, sim) in candidates.into_iter().take(MAX_CANDIDATES) {
+            if resembles_members(&tx, pid, face_id, embedding)? {
+                best_person = Some((pid, sim));
+                break;
             }
         }
 
@@ -723,6 +766,78 @@ impl Catalog {
         Ok(())
     }
 
+    /// Undoes the automatic assignments so grouping can run again with the stored embeddings.
+    ///
+    /// User-assigned faces (including removals) are not touched. A person the user decided on
+    /// (named, hidden, ignored or with a user-assigned face) also keeps its best automatic face:
+    /// naming, hiding and merging into it do not mark its faces, so without that one the name or
+    /// the choice would be left with nothing for the other faces to come back to. Persons left
+    /// without faces and without a name are deleted.
+    pub fn reset_automatic_face_grouping(&mut self) -> Result<(), CatalogError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "WITH decided AS (
+                 SELECT id FROM person p
+                 WHERE trim(coalesce(name, '')) <> '' OR hidden = 1 OR ignored = 1
+                    OR EXISTS (SELECT 1 FROM asset_face u
+                               WHERE u.person_id = p.id AND u.user_assigned = 1)),
+             anchor AS (
+                 SELECT id FROM (
+                     SELECT id, ROW_NUMBER() OVER (
+                         PARTITION BY person_id
+                         ORDER BY embedding IS NULL, score DESC, id ASC) AS rank
+                     FROM asset_face
+                     WHERE user_assigned = 0 AND person_id IN (SELECT id FROM decided))
+                 WHERE rank = 1)
+             UPDATE asset_face SET person_id = NULL, similarity = NULL
+             WHERE user_assigned = 0 AND id NOT IN (SELECT id FROM anchor)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM person
+             WHERE trim(coalesce(name, '')) = ''
+               AND id NOT IN (SELECT person_id FROM asset_face WHERE person_id IS NOT NULL)",
+            [],
+        )?;
+        let kept: Vec<i64> = tx
+            .prepare("SELECT id FROM person")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for person in kept {
+            recompute_person_centroid(&tx, person)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Faces with an embedding and no person that the user did not decide on: what
+    /// [`Catalog::reset_automatic_face_grouping`] leaves to group again. Best faces first, so
+    /// they start the groups.
+    pub fn ungrouped_face_embeddings(
+        &self,
+    ) -> Result<Vec<(i64, AssetId, [f32; 128])>, CatalogError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, asset_id, embedding
+             FROM asset_face
+             WHERE person_id IS NULL AND user_assigned = 0 AND embedding IS NOT NULL
+               AND {GROUPABLE_FACE_SQL}
+             ORDER BY score DESC, id ASC"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, AssetId(r.get(1)?), r.get::<_, Vec<u8>>(2)?))
+        })?;
+        let mut faces = Vec::new();
+        for row in rows {
+            let (id, asset, blob) = row?;
+            if let Some(embedding) = decode_face_embedding(&blob) {
+                faces.push((id, asset, embedding));
+            }
+        }
+        Ok(faces)
+    }
+
     /// Returns all asset IDs that have detected faces missing face embeddings.
     pub fn assets_with_faces_needing_embeddings(&self) -> Result<Vec<AssetId>, CatalogError> {
         let mut stmt = self.conn.prepare(
@@ -741,6 +856,12 @@ impl Catalog {
 pub fn person_pair(x: PersonId, y: PersonId) -> (PersonId, PersonId) {
     (x.min(y), x.max(y))
 }
+
+/// The rows of `asset_face` that grouping looks at: [`is_groupable_face`] outside drawn images.
+const GROUPABLE_FACE_SQL: &str = "score >= 0.9 AND min(x2 - x1, y2 - y1) >= 40
+    AND asset_id NOT IN (SELECT al.asset_id FROM asset_label al JOIN label l ON l.id = al.label_id
+                         WHERE l.kind = 'category' AND l.name IN ('Manga', 'Ilustración')
+                           AND al.status <> 'rejected')";
 
 /// Numbered placeholders for `roots`, so one query can repeat them and bind each root once.
 fn root_marks(roots: &[PathBuf]) -> String {

@@ -4,6 +4,7 @@ use crate::worker::Notify;
 use catalog::{AssetId, Catalog, SFACE_SIMILARITY_THRESHOLD};
 use fsguard::DestPath;
 use image::RgbImage;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,7 @@ use std::thread::{self, JoinHandle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FaceGroupEvent {
-    /// Photos handled so far, out of those with faces pending.
+    /// Steps done: one per stored face to group again, then one per photo with faces pending.
     Progress {
         done: usize,
         total: usize,
@@ -27,8 +28,9 @@ pub enum FaceGroupEvent {
     Failed(String),
 }
 
-/// Computes face embeddings and groups them into persons on a dedicated background thread with
-/// its own SQLite connection. Originals are only decoded in memory.
+/// Groups faces into persons on a dedicated background thread with its own SQLite connection:
+/// first the faces that already have an embedding (left by a regroup, no model needed), then the
+/// rest, computing their embeddings. Originals are only decoded in memory.
 pub struct FaceGroupWorker {
     cancel: Arc<AtomicBool>,
     rx: mpsc::Receiver<FaceGroupEvent>,
@@ -54,7 +56,7 @@ impl FaceGroupWorker {
         Self::start_with_loader(db, load, notify)
     }
 
-    /// `load` runs on the worker thread, only when there is pending work, and returns the
+    /// `load` runs on the worker thread, only when some face needs an embedding, and returns the
     /// function that computes the embedding of one face. Tests inject a fake one.
     pub fn start_with_loader<L, E>(db: DestPath, load: L, notify: Option<Notify>) -> Self
     where
@@ -119,18 +121,42 @@ where
     E: FnMut(&RgbImage, &[[f32; 2]; 5]) -> Result<[f32; 128], String>,
 {
     let mut cat = Catalog::open(db).map_err(|e| e.to_string())?;
+    let pending_error = |e| format!("no se pudieron buscar rostros pendientes: {e}");
+    let stored = cat.ungrouped_face_embeddings().map_err(pending_error)?;
     let assets: Vec<AssetId> = cat
         .assets_with_faces_needing_embeddings()
-        .map_err(|e| format!("no se pudieron buscar rostros pendientes: {e}"))?;
-    let total = assets.len();
+        .map_err(pending_error)?;
+    let stored_total = stored.len();
+    let total = stored_total + assets.len();
 
     let mut stopped = false;
     let mut grouped_faces = 0;
-    let mut grouped_photos = 0;
+    let mut grouped_photos = HashSet::new();
     let mut unreadable_photos = 0;
 
     if total > 0 {
         emit(FaceGroupEvent::Progress { done: 0, total });
+    }
+
+    for (index, (face, asset, embedding)) in stored.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            stopped = true;
+            break;
+        }
+        if cat
+            .group_face(face, &embedding, SFACE_SIMILARITY_THRESHOLD)
+            .is_ok()
+        {
+            grouped_faces += 1;
+            grouped_photos.insert(asset);
+        }
+        emit(FaceGroupEvent::Progress {
+            done: index + 1,
+            total,
+        });
+    }
+
+    if !stopped && !assets.is_empty() {
         let mut embed = load().map_err(|e| format!("no se pudo cargar el modelo SFace: {e}"))?;
 
         for (index, asset) in assets.into_iter().enumerate() {
@@ -163,14 +189,14 @@ where
                                 grouped_faces += 1;
                             }
                         }
-                        grouped_photos += 1;
+                        grouped_photos.insert(asset);
                     }
                     Err(_) => unreadable_photos += 1,
                 }
             }
 
             emit(FaceGroupEvent::Progress {
-                done: index + 1,
+                done: stored_total + index + 1,
                 total,
             });
         }
@@ -180,7 +206,7 @@ where
         stopped,
         total,
         grouped_faces,
-        grouped_photos,
+        grouped_photos: grouped_photos.len(),
         unreadable_photos,
     })
 }

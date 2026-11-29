@@ -23,6 +23,7 @@ pub struct PersonsViewState {
     pub postponed_persons: HashSet<PersonId>,
     /// «Después» on the "same person?" card, as `person_pair` orders them.
     pub postponed_pairs: HashSet<(PersonId, PersonId)>,
+    confirm_regroup: bool,
 }
 
 /// Faces a question card shows of each person it asks about.
@@ -116,6 +117,8 @@ pub struct PersonsOutcome {
     pub not_same: Option<(PersonId, PersonId)>,
     /// New value of the preference that hides the question cards.
     pub hide_questions: Option<bool>,
+    /// The user confirmed «Reagrupar caras automáticas».
+    pub regroup: bool,
     /// Photos whose face is on screen without its thumbnail yet: only these are asked for, since
     /// asking for every person's at once outgrows the texture cache and makes the faces flicker.
     pub wanted_thumbs: Vec<AssetId>,
@@ -387,6 +390,7 @@ pub fn draw(
     cards: &PersonCards,
     thumb_textures: &HashMap<String, TextureHandle>,
     questions_hidden: bool,
+    grouping: bool,
 ) -> PersonsOutcome {
     let mut outcome = PersonsOutcome::default();
 
@@ -431,6 +435,8 @@ pub fn draw(
                 });
             });
 
+            ui.add_space(theme::SPACE_SM);
+            draw_regroup(ui, palette, state, &mut outcome, grouping);
             ui.add_space(theme::SPACE_MD);
 
             if !state.selected.is_empty() {
@@ -607,6 +613,62 @@ pub fn draw(
         });
 
     outcome
+}
+
+/// «Reagrupar caras automáticas» and its confirmation.
+fn draw_regroup(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    state: &mut PersonsViewState,
+    outcome: &mut PersonsOutcome,
+    grouping: bool,
+) {
+    if grouping {
+        state.confirm_regroup = false;
+        ui.label(
+            RichText::new("Agrupando rostros… El progreso y «Cancelar» están en Configuración.")
+                .size(theme::FONT_SMALL)
+                .color(palette.text_secondary.color32()),
+        );
+    } else if !state.confirm_regroup {
+        if ui
+            .button("Reagrupar caras automáticas")
+            .on_hover_text("Rehace los grupos que formó la app, por si mezclan personas distintas")
+            .clicked()
+        {
+            state.confirm_regroup = true;
+        }
+    } else {
+        Frame::new()
+            .fill(palette.bg_panel.color32())
+            .stroke(Stroke::new(1.0, palette.accent.color32()))
+            .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+            .inner_margin(Margin::same(theme::SPACE_MD as i8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    "¿Reagrupar las caras automáticas? La app deshace sus propias asignaciones y \
+                     vuelve a agrupar esas caras. Se conserva lo que uniste o quitaste a mano. Las \
+                     personas con nombre, ocultas, ignoradas o unidas por ti conservan además su \
+                     mejor cara como referencia; el resto de sus caras puede acabar en otros \
+                     grupos. Los demás grupos sin nombre se rehacen. Las etiquetas y los archivos \
+                     originales no cambian. Esto no se puede deshacer.",
+                );
+                ui.add_space(theme::SPACE_XS);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(theme::primary_button(palette, "Sí, reagrupar"))
+                        .clicked()
+                    {
+                        outcome.regroup = true;
+                        state.confirm_regroup = false;
+                    }
+                    if ui.button("No reagrupar").clicked() {
+                        state.confirm_regroup = false;
+                    }
+                });
+            });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -169,3 +169,46 @@ fn stops_after_the_current_photo_when_cancelled() {
     );
     assert_eq!(lib.grouped(), [true, false, false]);
 }
+
+#[test]
+fn regroups_stored_embeddings_without_loading_the_model() {
+    let lib = library(None);
+    let run = |worker: FaceGroupWorker| {
+        let mut last = None;
+        while let Ok(ev) = worker.recv() {
+            last = Some(ev);
+        }
+        last
+    };
+    run(FaceGroupWorker::start_with_loader(
+        lib.db(),
+        || Ok(|_: &image::RgbImage, _: &[[f32; 2]; 5]| Ok(embedding())),
+        None,
+    ));
+    Catalog::open(&lib.db())
+        .unwrap()
+        .reset_automatic_face_grouping()
+        .unwrap();
+    assert_eq!(lib.grouped(), [false, false, false]);
+    let before = lib.originals();
+
+    type Embed = fn(&image::RgbImage, &[[f32; 2]; 5]) -> Result<[f32; 128], String>;
+    let last = run(FaceGroupWorker::start_with_loader(
+        lib.db(),
+        || -> Result<Embed, String> { panic!("el modelo no hace falta") },
+        None,
+    ));
+
+    assert_eq!(
+        last,
+        Some(FaceGroupEvent::Finished {
+            stopped: false,
+            total: 3,
+            grouped_faces: 3,
+            grouped_photos: 3,
+            unreadable_photos: 0,
+        })
+    );
+    assert_eq!(lib.grouped(), [true, true, true]);
+    assert_eq!(before, lib.originals());
+}
