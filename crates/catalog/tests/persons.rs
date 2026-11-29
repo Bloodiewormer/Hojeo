@@ -927,3 +927,281 @@ fn merging_persons_keeps_not_same_answers_on_the_merged_person() {
     s.cat.merge_persons(p[2], p[0]).unwrap();
     assert_eq!(candidate(&s, &HashSet::new()), None);
 }
+
+/// One indexed photo with `n` clear faces; returns their ids.
+fn faces_in_one_photo(s: &mut Setup, rel: &str, n: usize) -> Vec<i64> {
+    let asset = s.asset(rel);
+    let faces = vec![DetectedFace::new([10.0, 10.0, 100.0, 100.0], 0.95); n];
+    s.cat
+        .save_vision_result(asset, SIGLIP2_MODEL_ID, &vec![0.0; EMBEDDING_DIM], &faces)
+        .unwrap();
+    let details = s.cat.asset_face_details(asset).unwrap();
+    details.iter().map(|f| f.id).collect()
+}
+
+/// A face of `identity`: `weight` of it plus a part only this face has, so two faces of one
+/// identity with the same weight have cosine `weight * weight`.
+fn face_of(identity: &[f32; 128], weight: f32, own_dim: usize) -> [f32; 128] {
+    let mut v = identity.map(|x| x * weight);
+    v[own_dim] += (1.0 - weight * weight).sqrt();
+    v
+}
+
+fn person_of(
+    s: &mut Setup,
+    face: i64,
+    embedding: &[f32; 128],
+    threshold: f32,
+) -> catalog::PersonId {
+    s.cat
+        .group_face(face, embedding, threshold)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_relative_near_the_average_but_unlike_the_faces_is_kept_apart() {
+    let mut s = setup(&[("a.jpg", b"1")]);
+    let faces = faces_in_one_photo(&mut s, "a.jpg", 32);
+    let alike = 0.45f32.sqrt();
+    // Two identities 0.79 apart: a face of one has cosine 0.356 to each face of the other.
+    let first = unit_vector_128(0);
+    let second = blended_vector_128(0, 1, 0.79, (1.0f32 - 0.79 * 0.79).sqrt());
+    let a: Vec<_> = (0..16).map(|i| face_of(&first, alike, 10 + i)).collect();
+    let b: Vec<_> = (0..16).map(|i| face_of(&second, alike, 40 + i)).collect();
+
+    // 0.4: two faces of one identity here are only 0.45 apart.
+    let person_a = person_of(&mut s, faces[0], &a[0], 0.4);
+    for i in 1..16 {
+        assert_eq!(person_of(&mut s, faces[i], &a[i], 0.4), person_a);
+    }
+
+    // The average of A alone would take the first face of B.
+    let mut average = [0.0f32; 128];
+    for e in &a {
+        for (sum, x) in average.iter_mut().zip(e) {
+            *sum += x;
+        }
+    }
+    let norm = average.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let average = average.map(|x| x / norm);
+    assert!(cosine_similarity_128(&b[0], &average) >= 0.5);
+
+    let person_b = person_of(&mut s, faces[16], &b[0], 0.5);
+    assert_ne!(person_b, person_a);
+    // The average of A stays the closest to some B faces: the next candidate must still be tried.
+    for i in 1..16 {
+        assert_eq!(person_of(&mut s, faces[16 + i], &b[i], 0.4), person_b);
+    }
+}
+
+#[test]
+fn one_person_with_natural_spread_stays_in_one_group() {
+    let mut s = setup(&[("a.jpg", b"1")]);
+    let faces = faces_in_one_photo(&mut s, "a.jpg", 30);
+    let who = unit_vector_128(0);
+    let mut first = None;
+    for (i, face) in faces.iter().enumerate() {
+        // Mostly clear faces and, every fifth, a hard one (0.42 to another hard one).
+        let weight = if i % 5 == 4 { 0.65 } else { 0.8 };
+        let person = person_of(
+            &mut s,
+            *face,
+            &face_of(&who, weight, 10 + i),
+            catalog::SFACE_SIMILARITY_THRESHOLD,
+        );
+        assert_eq!(*first.get_or_insert(person), person, "face {i}");
+    }
+}
+
+#[test]
+fn hand_added_faces_that_look_different_do_not_freeze_a_person() {
+    let mut s = setup(&[("a.jpg", b"1")]);
+    let faces = faces_in_one_photo(&mut s, "a.jpg", 15);
+    let now = unit_vector_128(0);
+    // The same person as a child: only 0.3 like the photos of today.
+    let child = blended_vector_128(0, 1, 0.3, (1.0f32 - 0.3 * 0.3).sqrt());
+
+    let person = person_of(&mut s, faces[0], &face_of(&now, 0.9, 10), 0.4);
+    for (i, face) in faces.iter().enumerate().take(4).skip(1) {
+        let joined = person_of(&mut s, *face, &face_of(&now, 0.9, 10 + i), 0.4);
+        assert_eq!(joined, person);
+    }
+    // Added by hand: eight of twelve, so counted together only a third would look like today.
+    for (i, face) in faces.iter().enumerate().take(12).skip(4) {
+        person_of(&mut s, *face, &face_of(&child, 0.9, 10 + i), 1.01);
+        s.cat.assign_face_to_person(*face, person, true).unwrap();
+    }
+
+    // Like the automatic faces only, then like the manual ones only.
+    let adult = person_of(&mut s, faces[12], &face_of(&now, 0.9, 30), 0.4);
+    assert_eq!(adult, person);
+    let young = person_of(&mut s, faces[13], &face_of(&child, 0.9, 31), 0.4);
+    assert_eq!(young, person);
+    // Close enough to the centroid, but like neither set of faces.
+    let between = blended_vector_128(0, 1, 1.0, 1.0);
+    let other = person_of(&mut s, faces[14], &face_of(&between, 0.45, 32), 0.4);
+    assert_ne!(other, person);
+}
+
+#[test]
+fn regrouping_never_touches_the_persons_the_user_decided_on() {
+    let mut s = setup(&[("a.jpg", b"1")]);
+    // Nine identities with two faces each, so every one is a person of two automatic faces.
+    let faces = faces_in_one_photo(&mut s, "a.jpg", 18);
+    let embeddings: Vec<[f32; 128]> = (0..18)
+        .map(|i| face_of(&unit_vector_128(i / 2), 0.9, 20 + i))
+        .collect();
+    let threshold = catalog::SFACE_SIMILARITY_THRESHOLD;
+    let persons: Vec<_> = (0..18)
+        .map(|i| person_of(&mut s, faces[i], &embeddings[i], threshold))
+        .collect();
+    let [
+        named,
+        target,
+        source,
+        no_a,
+        no_b,
+        hidden,
+        ignored,
+        pinned,
+        plain,
+    ] = std::array::from_fn(|i| persons[2 * i]);
+
+    s.cat.rename_person(named, Some("Ana")).unwrap();
+    s.cat.merge_persons(source, target).unwrap();
+    s.cat.mark_persons_not_same(no_a, no_b).unwrap();
+    s.cat.set_person_hidden(hidden, true).unwrap();
+    s.cat.set_person_ignored(ignored, true).unwrap();
+    s.cat
+        .assign_face_to_person(faces[14], pinned, true)
+        .unwrap();
+    let named_empty = s.cat.create_person(Some("Sin fotos")).unwrap();
+    let hidden_empty = s.cat.create_person(None).unwrap();
+    s.cat.set_person_hidden(hidden_empty, true).unwrap();
+    let empty = s.cat.create_person(None).unwrap();
+
+    let state = |s: &Setup| s.cat.asset_face_details(s.asset("a.jpg")).unwrap();
+    let before = state(&s);
+    // Merging locks the faces of both sides, also the ones the target already had.
+    let merged_and_locked =
+        |f: &catalog::FaceDetail| f.person_id == Some(target) && f.user_assigned;
+    assert!(before[2..6].iter().all(merged_and_locked));
+
+    s.cat.reset_automatic_face_grouping().unwrap();
+
+    let after = state(&s);
+    assert_eq!(after[..16], before[..16]);
+    for face in &after[16..] {
+        assert_eq!((face.person_id, face.similarity), (None, None));
+        assert!(face.has_embedding, "embeddings are kept");
+    }
+    for kept in [
+        named,
+        target,
+        no_a,
+        no_b,
+        hidden,
+        ignored,
+        pinned,
+        named_empty,
+        hidden_empty,
+    ] {
+        assert!(s.cat.get_person(kept).unwrap().is_some(), "{kept:?}");
+    }
+    assert!(s.cat.get_person(plain).unwrap().is_none());
+    assert!(s.cat.get_person(empty).unwrap().is_none());
+    let not_same: Vec<(i64, i64)> = rusqlite::Connection::open(s._db.as_path())
+        .unwrap()
+        .prepare("SELECT a, b FROM person_not_same")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(not_same, [(no_a.0, no_b.0)]);
+
+    let pending = s.cat.ungrouped_face_embeddings().unwrap();
+    assert_eq!(pending.len(), 2);
+    for (face, _, embedding) in pending {
+        s.cat.group_face(face, &embedding, threshold).unwrap();
+    }
+    let regrouped = state(&s);
+    assert!(regrouped[16].person_id.is_some());
+    assert_eq!(regrouped[16].person_id, regrouped[17].person_id);
+    assert!(s.cat.ungrouped_face_embeddings().unwrap().is_empty());
+}
+
+#[test]
+fn only_stored_faces_that_grouping_would_take_count_as_ungrouped() {
+    let mut s = setup(&[("a.jpg", b"1")]);
+    let face = faces_in_one_photo(&mut s, "a.jpg", 1)[0];
+    let asset = s.asset("a.jpg");
+    let pending = |s: &Setup| s.cat.has_ungrouped_face_embeddings().unwrap();
+    assert!(!pending(&s), "no embedding yet");
+
+    person_of(&mut s, face, &unit_vector_128(0), 0.5);
+    assert!(!pending(&s), "already grouped");
+    s.cat.reset_automatic_face_grouping().unwrap();
+    assert!(pending(&s));
+
+    let manga = s
+        .cat
+        .label(LabelKind::Category, catalog::TYPE_MANGA)
+        .unwrap();
+    s.cat.accept(asset, manga).unwrap();
+    assert!(!pending(&s), "drawn images are not grouped");
+    s.cat.reject(asset, manga).unwrap();
+    assert!(pending(&s));
+
+    let person = person_of(&mut s, face, &unit_vector_128(0), 0.5);
+    s.cat.remove_asset_from_person(asset, person).unwrap();
+    assert!(!pending(&s), "removed by the user");
+}
+
+#[test]
+fn regrouping_only_clears_faces_that_grouping_will_take_again() {
+    let mut s = setup(&[("a.jpg", b"1"), ("b.jpg", b"2"), ("c.jpg", b"3")]);
+    let a = faces_in_one_photo(&mut s, "a.jpg", 2);
+    let b = faces_in_one_photo(&mut s, "b.jpg", 1);
+    // One face within today's limits (below the first ones, 0.9 and 40 px) and one outside.
+    let c = s.asset("c.jpg");
+    let c_faces = [
+        DetectedFace::new([10.0, 10.0, 45.0, 45.0], 0.85),
+        DetectedFace::new([10.0, 10.0, 100.0, 100.0], 0.75),
+    ];
+    s.cat
+        .save_vision_result(c, SIGLIP2_MODEL_ID, &vec![0.0; EMBEDDING_DIM], &c_faces)
+        .unwrap();
+    let details = s.cat.asset_face_details(c).unwrap();
+    let c_ids: Vec<i64> = details.iter().map(|f| f.id).collect();
+
+    let person = person_of(&mut s, a[0], &unit_vector_128(0), 0.5);
+    let drawn = person_of(&mut s, b[0], &unit_vector_128(2), 0.5);
+    s.cat
+        .remove_asset_from_person(s.asset("a.jpg"), person)
+        .unwrap();
+    person_of(&mut s, a[1], &unit_vector_128(1), 0.5);
+    person_of(&mut s, c_ids[0], &unit_vector_128(3), 0.5);
+    let unclear = person_of(&mut s, c_ids[1], &unit_vector_128(4), 0.5);
+    let manga = s
+        .cat
+        .label(LabelKind::Category, catalog::TYPE_MANGA)
+        .unwrap();
+    s.cat.accept(s.asset("b.jpg"), manga).unwrap();
+
+    s.cat.reset_automatic_face_grouping().unwrap();
+
+    let mut pending: Vec<i64> = s
+        .cat
+        .ungrouped_face_embeddings()
+        .unwrap()
+        .iter()
+        .map(|(face, _, _)| *face)
+        .collect();
+    pending.sort_unstable();
+    assert_eq!(pending, [a[1], c_ids[0]]);
+    let person_now = |asset, i: usize| s.cat.asset_face_details(asset).unwrap()[i].person_id;
+    assert_eq!(person_now(s.asset("b.jpg"), 0), Some(drawn));
+    assert_eq!(person_now(c, 1), Some(unclear));
+}

@@ -349,10 +349,7 @@ pub fn draw(
                                         let text = if total == 0 {
                                             "Preparando la agrupación…".to_string()
                                         } else {
-                                            format!(
-                                                "Agrupando rostros: {done} de {}",
-                                                count_phrase(total, "foto", "fotos")
-                                            )
+                                            format!("Agrupando rostros: {done} de {total}")
                                         };
                                         ui.label(
                                             RichText::new(text)

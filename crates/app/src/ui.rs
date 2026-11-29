@@ -306,6 +306,14 @@ impl PhotosortApp {
                 stage: StageKind::Rules,
                 elapsed_secs: 9.6,
             };
+        } else if app
+            .catalog
+            .as_ref()
+            .is_some_and(|c| c.has_ungrouped_face_embeddings().unwrap_or(false))
+        {
+            // A regroup cancelled or closed midway leaves faces without a person: finish it.
+            // Stored vectors only: starting the app never analyzes photos on its own.
+            app.start_face_grouping(&cc.egui_ctx, true);
         }
         app
     }
@@ -1027,7 +1035,7 @@ impl PhotosortApp {
                         finished_face_group = true;
                         needs_full_reload = true;
                         self.status_notice = Some(if total == 0 {
-                            "Todos los rostros detectados ya tienen vector y grupo".into()
+                            "No había rostros que agrupar".into()
                         } else {
                             let prefix = if stopped {
                                 "Agrupación cancelada"
@@ -1044,6 +1052,12 @@ impl PhotosortApp {
                                     " (sin poder leer: {})",
                                     count_phrase(unreadable_photos, "foto", "fotos")
                                 ));
+                            }
+                            if stopped {
+                                notice.push_str(
+                                    ". Los demás rostros siguen sin grupo: para terminar, usa \
+                                     «Agrupar ahora» o activa «Agrupar rostros» en Configuración",
+                                );
                             }
                             notice
                         });
@@ -1315,7 +1329,8 @@ impl PhotosortApp {
         }
     }
 
-    fn start_face_grouping(&mut self, ctx: &egui::Context) {
+    /// `stored_only` groups the saved face vectors without loading the model or opening photos.
+    fn start_face_grouping(&mut self, ctx: &egui::Context, stored_only: bool) {
         if self.face_group_worker.is_some() {
             return;
         }
@@ -1328,10 +1343,16 @@ impl PhotosortApp {
             self.status_notice = Some(format!("Espera a que termine {task}"));
             return;
         }
-        let Some(models_dir) = self.settings.vision_models_dir.clone() else {
-            self.status_notice =
-                Some("Falta la carpeta de modelos de visión; configúrala en Configuración".into());
-            return;
+        let models_dir = if stored_only {
+            None
+        } else {
+            let Some(dir) = self.settings.vision_models_dir.clone() else {
+                self.status_notice = Some(
+                    "Falta la carpeta de modelos de visión; configúrala en Configuración".into(),
+                );
+                return;
+            };
+            Some(dir)
         };
         let roots = self.settings.valid_roots();
         match settings::db_dest_path(&self.data_dir, &roots) {
@@ -1339,16 +1360,46 @@ impl PhotosortApp {
                 let ctx_clone = ctx.clone();
                 let notify: Notify = Arc::new(move || ctx_clone.request_repaint());
                 self.settings_state.face_grouping = Some((0, 0));
-                self.face_group_worker = Some(FaceGroupWorker::start(
-                    db,
-                    models_dir,
-                    self.settings.ocr_device,
-                    Some(notify),
-                ));
+                self.face_group_worker = Some(match models_dir {
+                    Some(dir) => {
+                        FaceGroupWorker::start(db, dir, self.settings.ocr_device, Some(notify))
+                    }
+                    None => FaceGroupWorker::start_stored_only(db, Some(notify)),
+                });
                 self.sync_engine_yield();
             }
             Err(e) => self.banner_error = Some(e.to_string()),
         }
+    }
+
+    /// Undoes the automatic face assignments and lets the grouping worker redo them.
+    fn regroup_faces(&mut self, ctx: &egui::Context) {
+        // Checked first: a reset that cannot group again would leave the faces without a person.
+        if let Some(task) = self.foreground_heavy_task() {
+            self.status_notice = Some(format!("Espera a que termine {task}"));
+            return;
+        }
+        let Some(cat) = &mut self.catalog else {
+            return;
+        };
+        if let Err(e) = cat.reset_automatic_face_grouping() {
+            self.banner_error = Some(format!("No se pudieron reagrupar las caras: {e}"));
+            return;
+        }
+        self.forget_person_ids();
+        self.reload_catalog();
+        self.start_face_grouping(ctx, true);
+    }
+
+    /// After persons are deleted: SQLite may give their ids to new ones.
+    fn forget_person_ids(&mut self) {
+        self.filter.persons.clear();
+        for point in &mut self.back_stack {
+            point.filter.persons.clear();
+        }
+        let show_hidden = self.persons_view.show_hidden;
+        self.persons_view = Default::default();
+        self.persons_view.show_hidden = show_hidden;
     }
 
     /// Drops the grouping worker: cancels it and waits for it to leave the catalog.
@@ -2453,6 +2504,8 @@ impl PhotosortApp {
                         &self.person_cards,
                         &self.thumb_textures,
                         self.settings.hide_person_questions,
+                        self.face_group_worker.is_some(),
+                        self.demo_mode,
                     );
                     let mut catalog_mutated = false;
                     if let Some((pid, name)) = &outcome.renamed {
@@ -2537,7 +2590,9 @@ impl PhotosortApp {
                     }
                 }
 
-                if let Some(pid) = outcome.open_in_gallery {
+                if outcome.regroup {
+                    self.regroup_faces(&ctx);
+                } else if let Some(pid) = outcome.open_in_gallery {
                     self.push_back_point();
                     self.filter.clear_filters();
                     self.filter.persons.insert(pid);
@@ -2643,12 +2698,7 @@ impl PhotosortApp {
                 {
                     match cat.clear_face_grouping_data() {
                         Ok(()) => {
-                            self.filter.persons.clear();
-                            for point in &mut self.back_stack {
-                                point.filter.persons.clear();
-                            }
-                            self.persons_view.postponed_persons.clear();
-                            self.persons_view.postponed_pairs.clear();
+                            self.forget_person_ids();
                             self.status_notice = Some(
                                 "Se han borrado los datos de rostros, grupos y nombres".into(),
                             );
@@ -2662,7 +2712,7 @@ impl PhotosortApp {
                     self.reload_catalog();
                 }
                 if outcome.start_face_grouping {
-                    self.start_face_grouping(&ctx);
+                    self.start_face_grouping(&ctx, false);
                 }
                 if outcome.settings_changed {
                     self.save_settings_and_sync_engine();

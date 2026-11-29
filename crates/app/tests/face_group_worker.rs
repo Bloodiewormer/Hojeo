@@ -169,3 +169,83 @@ fn stops_after_the_current_photo_when_cancelled() {
     );
     assert_eq!(lib.grouped(), [true, false, false]);
 }
+
+#[test]
+fn stored_only_never_opens_the_photos_still_missing_an_embedding() {
+    // The third photo cannot be decoded: any attempt to read it would be counted as unreadable.
+    let lib = library(Some(2));
+    {
+        let mut cat = Catalog::open(&lib.db()).unwrap();
+        for asset in &lib.assets[..2] {
+            let face = cat.asset_face_details(*asset).unwrap()[0].id;
+            cat.group_face(face, &embedding(), 0.5).unwrap();
+        }
+        cat.reset_automatic_face_grouping().unwrap();
+    }
+    let before = lib.originals();
+
+    let worker = FaceGroupWorker::start_stored_only(lib.db(), None);
+    let mut events = Vec::new();
+    while let Ok(ev) = worker.recv() {
+        events.push(ev);
+    }
+
+    let mut expected: Vec<FaceGroupEvent> = (0..=2)
+        .map(|done| FaceGroupEvent::Progress { done, total: 2 })
+        .collect();
+    expected.push(FaceGroupEvent::Finished {
+        stopped: false,
+        total: 2,
+        grouped_faces: 2,
+        grouped_photos: 2,
+        unreadable_photos: 0,
+    });
+    assert_eq!(events, expected);
+    assert_eq!(lib.grouped(), [true, true, false]);
+    let cat = Catalog::open(&lib.db()).unwrap();
+    assert!(!cat.asset_face_details(lib.assets[2]).unwrap()[0].has_embedding);
+    assert_eq!(before, lib.originals());
+}
+
+#[test]
+fn regroups_stored_embeddings_without_loading_the_model() {
+    let lib = library(None);
+    let run = |worker: FaceGroupWorker| {
+        let mut last = None;
+        while let Ok(ev) = worker.recv() {
+            last = Some(ev);
+        }
+        last
+    };
+    run(FaceGroupWorker::start_with_loader(
+        lib.db(),
+        || Ok(|_: &image::RgbImage, _: &[[f32; 2]; 5]| Ok(embedding())),
+        None,
+    ));
+    Catalog::open(&lib.db())
+        .unwrap()
+        .reset_automatic_face_grouping()
+        .unwrap();
+    assert_eq!(lib.grouped(), [false, false, false]);
+    let before = lib.originals();
+
+    type Embed = fn(&image::RgbImage, &[[f32; 2]; 5]) -> Result<[f32; 128], String>;
+    let last = run(FaceGroupWorker::start_with_loader(
+        lib.db(),
+        || -> Result<Embed, String> { panic!("el modelo no hace falta") },
+        None,
+    ));
+
+    assert_eq!(
+        last,
+        Some(FaceGroupEvent::Finished {
+            stopped: false,
+            total: 3,
+            grouped_faces: 3,
+            grouped_photos: 3,
+            unreadable_photos: 0,
+        })
+    );
+    assert_eq!(lib.grouped(), [true, true, true]);
+    assert_eq!(before, lib.originals());
+}
