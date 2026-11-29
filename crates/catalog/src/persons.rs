@@ -728,11 +728,14 @@ impl Catalog {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT asset_id
              FROM asset_face
-             WHERE embedding IS NULL AND score >= 0.9 AND min(x2 - x1, y2 - y1) >= 40
+             WHERE embedding IS NULL AND score >= ?1 AND min(x2 - x1, y2 - y1) >= ?2
                AND asset_id NOT IN (SELECT al.asset_id FROM asset_label al JOIN label l ON l.id = al.label_id WHERE l.kind = 'category' AND l.name IN ('Manga', 'Ilustración') AND al.status <> 'rejected')
              ORDER BY asset_id ASC",
         )?;
-        let rows = stmt.query_map([], |r| Ok(AssetId(r.get(0)?)))?;
+        // Same limits as `is_groupable_face`, which the worker applies to each face.
+        let rows = stmt.query_map(params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX], |r| {
+            Ok(AssetId(r.get(0)?))
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }
