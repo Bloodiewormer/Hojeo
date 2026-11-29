@@ -1,6 +1,7 @@
 use crate::model::{format_bytes, format_timestamp_plain, format_timestamp_utc};
 use crate::theme::{self, Palette};
 use crate::views::gallery::fit_rect;
+use crate::views::persons::draw_face_chip;
 use catalog::{
     AssetId, AssetWork, Assignment, DetectedFace, Entry, LabelId, LabelKind, OcrLine,
     SCREENSHOT_CATEGORY, Source, Status, WorkSummary,
@@ -13,6 +14,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 pub const NEW_LABEL_INPUT_ID: &str = "photosort_inspector_new_label";
+const FACE_CHIP_SIZE: f32 = 40.0;
 
 pub struct InspectorState {
     pub asset: Option<AssetId>,
@@ -69,6 +71,8 @@ pub struct InspectorOutcome {
     pub add_alias_from_ocr: Option<(AssetId, LabelId, String)>,
     pub remove_person_from_asset: Option<(catalog::PersonId, AssetId)>,
     pub open_persons: bool,
+    /// A face crop is on screen without the photo's thumbnail yet.
+    pub wants_thumb: bool,
 }
 
 /// Renders the right-side inspector ONLY when `selected_entry` is `Some`.
@@ -82,6 +86,7 @@ pub fn draw(
     state: &mut InspectorState,
     works: &[WorkSummary],
     preview_loaded: Option<&(PathBuf, Result<TextureHandle, String>)>,
+    thumb: Option<&TextureHandle>,
 ) -> InspectorOutcome {
     let mut outcome = InspectorOutcome::default();
     let Some(entry) = selected_entry else {
@@ -450,9 +455,11 @@ pub fn draw(
                                     .inner_margin(Margin::same(theme::SPACE_SM as i8))
                                     .show(ui, |ui| {
                                         let label = person_name.as_deref().unwrap_or("Sin nombre");
-                                        egui::Sides::new().shrink_left().truncate().show(
+                                        let mut wants_thumb = false;
+                                        egui::Sides::new().height(FACE_CHIP_SIZE).shrink_left().truncate().show(
                                             ui,
                                             |ui| {
+                                                wants_thumb = draw_face_chip(ui, palette, face, thumb, FACE_CHIP_SIZE);
                                                 ui.add(egui::Label::new(RichText::new(label).strong()).truncate())
                                                     .on_hover_text(label);
                                             },
@@ -466,6 +473,7 @@ pub fn draw(
                                                 }
                                             },
                                         );
+                                        outcome.wants_thumb |= wants_thumb;
                                     });
                                 ui.add_space(theme::SPACE_XS);
                             }
@@ -1076,6 +1084,7 @@ mod tests {
                     true,
                     state,
                     &[],
+                    None,
                     None,
                 );
                 // The size egui keeps for the panel: what it shows once the drag ends.

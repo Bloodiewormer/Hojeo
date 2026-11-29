@@ -1930,8 +1930,10 @@ impl PhotosortApp {
                     &mut self.inspector,
                     &self.works,
                     self.preview_loaded.as_ref(),
+                    primary_entry
+                        .as_ref()
+                        .and_then(|e| self.thumb_textures.get(&e.sha256)),
                 );
-
                 let work_banner = self.work_order_view.as_ref().map(|(_, name)| name.as_str());
 
                 let mut naming_outcome = None;
@@ -1984,6 +1986,15 @@ impl PhotosortApp {
                             && self.export_wizard.is_none(),
                     },
                 );
+                // After the gallery: its `set_visible` drops requests for photos off its screen.
+                if insp_out.wants_thumb
+                    && let Some(e) = &primary_entry
+                {
+                    self.request_face_thumbs([&ThumbRequest {
+                        source: e.path.clone(),
+                        sha256: e.sha256.clone(),
+                    }]);
+                }
                 if gal_out.reload {
                     self.reload_folders();
                 }

@@ -116,7 +116,9 @@ pub fn draw_naming_card(
             ui.horizontal(|ui| {
                 // Display sample face crops (up to 4)
                 for face in sample_faces {
-                    if draw_face_chip(ui, palette, face, thumb_textures, thumbs, 44.0) {
+                    let thumb = thumbs.get(&face.asset_id);
+                    let texture = thumb.and_then(|t| thumb_textures.get(&t.sha256));
+                    if draw_face_chip(ui, palette, face, texture, 44.0) {
                         outcome.wanted_thumbs.push(face.asset_id);
                     }
                 }
@@ -216,17 +218,13 @@ pub fn draw_naming_card(
 }
 
 /// Returns true when the chip is on screen but its thumbnail is not loaded yet.
-fn draw_face_chip(
+pub(crate) fn draw_face_chip(
     ui: &mut egui::Ui,
     palette: &Palette,
     face: &FaceDetail,
-    thumb_textures: &HashMap<String, TextureHandle>,
-    thumbs: &HashMap<AssetId, ThumbRequest>,
+    texture: Option<&TextureHandle>,
     size_px: f32,
 ) -> bool {
-    let sha256 = thumbs.get(&face.asset_id).map(|t| &t.sha256);
-    let texture = sha256.and_then(|sha| thumb_textures.get(sha));
-
     let (rect, _response) = ui.allocate_exact_size(Vec2::splat(size_px), egui::Sense::hover());
 
     if let Some(tex) = texture {
@@ -516,7 +514,9 @@ fn draw_person_card(
             ui.horizontal(|ui| {
                 // Representative face crop
                 if let Some(face) = cards.covers.get(&person.id) {
-                    if draw_face_chip(ui, palette, face, thumb_textures, &cards.thumbs, 56.0) {
+                    let thumb = cards.thumbs.get(&face.asset_id);
+                    let texture = thumb.and_then(|t| thumb_textures.get(&t.sha256));
+                    if draw_face_chip(ui, palette, face, texture, 56.0) {
                         outcome.wanted_thumbs.push(face.asset_id);
                     }
                 } else {
