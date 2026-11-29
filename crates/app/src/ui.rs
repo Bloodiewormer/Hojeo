@@ -2037,6 +2037,12 @@ impl PhotosortApp {
                 if gal_out.open_viewer || insp_out.open_viewer {
                     self.viewer_open = true;
                 }
+                if insp_out.play_video
+                    && let Some(entry) = self.selection.primary().and_then(|i| self.entries.get(i))
+                    && let Err(e) = views::duplicates::open_with_default_app(&entry.path)
+                {
+                    self.banner_error = Some(format!("No se pudo abrir el video: {e}"));
+                }
                 if gal_out.exit_similarity {
                     // «Volver a la galería» goes to the gallery itself, not one step back.
                     self.back_stack.clear();
@@ -2210,6 +2216,7 @@ impl PhotosortApp {
                     &self.entries,
                     &mut self.selection,
                     self.preview_loaded.as_ref(),
+                    &mut self.banner_error,
                 ) {
                     self.sync_inspector(false);
                 }

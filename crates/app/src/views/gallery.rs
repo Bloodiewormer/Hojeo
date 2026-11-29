@@ -739,6 +739,7 @@ pub fn draw_viewer_overlay(
     entries: &[Entry],
     selection: &mut Selection,
     preview_loaded: Option<&(PathBuf, Result<TextureHandle, String>)>,
+    open_error: &mut Option<String>,
 ) -> bool {
     if !*viewer_open {
         return false;
@@ -776,6 +777,13 @@ pub fn draw_viewer_overlay(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Cerrar").clicked() {
                                 *viewer_open = false;
+                            }
+                            if entry.media_type == catalog::MediaType::Video
+                                && ui.button("Reproducir").clicked()
+                                && let Err(e) =
+                                    crate::views::duplicates::open_with_default_app(&entry.path)
+                            {
+                                *open_error = Some(format!("No se pudo abrir el video: {e}"));
                             }
                             if ui.button("Siguiente").clicked() {
                                 selection.move_cursor(
