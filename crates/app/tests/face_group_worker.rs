@@ -171,6 +171,43 @@ fn stops_after_the_current_photo_when_cancelled() {
 }
 
 #[test]
+fn stored_only_never_opens_the_photos_still_missing_an_embedding() {
+    // The third photo cannot be decoded: any attempt to read it would be counted as unreadable.
+    let lib = library(Some(2));
+    {
+        let mut cat = Catalog::open(&lib.db()).unwrap();
+        for asset in &lib.assets[..2] {
+            let face = cat.asset_face_details(*asset).unwrap()[0].id;
+            cat.group_face(face, &embedding(), 0.5).unwrap();
+        }
+        cat.reset_automatic_face_grouping().unwrap();
+    }
+    let before = lib.originals();
+
+    let worker = FaceGroupWorker::start_stored_only(lib.db(), None);
+    let mut events = Vec::new();
+    while let Ok(ev) = worker.recv() {
+        events.push(ev);
+    }
+
+    let mut expected: Vec<FaceGroupEvent> = (0..=2)
+        .map(|done| FaceGroupEvent::Progress { done, total: 2 })
+        .collect();
+    expected.push(FaceGroupEvent::Finished {
+        stopped: false,
+        total: 2,
+        grouped_faces: 2,
+        grouped_photos: 2,
+        unreadable_photos: 0,
+    });
+    assert_eq!(events, expected);
+    assert_eq!(lib.grouped(), [true, true, false]);
+    let cat = Catalog::open(&lib.db()).unwrap();
+    assert!(!cat.asset_face_details(lib.assets[2]).unwrap()[0].has_embedding);
+    assert_eq!(before, lib.originals());
+}
+
+#[test]
 fn regroups_stored_embeddings_without_loading_the_model() {
     let lib = library(None);
     let run = |worker: FaceGroupWorker| {

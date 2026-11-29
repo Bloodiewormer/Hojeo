@@ -56,9 +56,25 @@ impl FaceGroupWorker {
         Self::start_with_loader(db, load, notify)
     }
 
+    /// Only groups again the faces that already have an embedding: it needs no model and opens no
+    /// photo, so it can run without the user asking for their photos to be analyzed.
+    pub fn start_stored_only(db: DestPath, notify: Option<Notify>) -> Self {
+        type Embed = fn(&RgbImage, &[[f32; 2]; 5]) -> Result<[f32; 128], String>;
+        Self::spawn(db, None::<fn() -> Result<Embed, String>>, notify)
+    }
+
     /// `load` runs on the worker thread, only when some face needs an embedding, and returns the
     /// function that computes the embedding of one face. Tests inject a fake one.
     pub fn start_with_loader<L, E>(db: DestPath, load: L, notify: Option<Notify>) -> Self
+    where
+        L: FnOnce() -> Result<E, String> + Send + 'static,
+        E: FnMut(&RgbImage, &[[f32; 2]; 5]) -> Result<[f32; 128], String>,
+    {
+        Self::spawn(db, Some(load), notify)
+    }
+
+    /// Without `load`, only the stored phase runs.
+    fn spawn<L, E>(db: DestPath, load: Option<L>, notify: Option<Notify>) -> Self
     where
         L: FnOnce() -> Result<E, String> + Send + 'static,
         E: FnMut(&RgbImage, &[[f32; 2]; 5]) -> Result<[f32; 128], String>,
@@ -112,7 +128,7 @@ impl Drop for FaceGroupWorker {
 
 fn run<L, E>(
     db: &DestPath,
-    load: L,
+    load: Option<L>,
     cancel: &AtomicBool,
     emit: &dyn Fn(FaceGroupEvent),
 ) -> Result<FaceGroupEvent, String>
@@ -123,9 +139,12 @@ where
     let mut cat = Catalog::open(db).map_err(|e| e.to_string())?;
     let pending_error = |e| format!("no se pudieron buscar rostros pendientes: {e}");
     let stored = cat.ungrouped_face_embeddings().map_err(pending_error)?;
-    let assets: Vec<AssetId> = cat
-        .assets_with_faces_needing_embeddings()
-        .map_err(pending_error)?;
+    let assets: Vec<AssetId> = if load.is_some() {
+        cat.assets_with_faces_needing_embeddings()
+            .map_err(pending_error)?
+    } else {
+        Vec::new()
+    };
     let stored_total = stored.len();
     let total = stored_total + assets.len();
 
@@ -156,7 +175,10 @@ where
         });
     }
 
-    if !stopped && !assets.is_empty() {
+    if let Some(load) = load
+        && !stopped
+        && !assets.is_empty()
+    {
         let mut embed = load().map_err(|e| format!("no se pudo cargar el modelo SFace: {e}"))?;
 
         for (index, asset) in assets.into_iter().enumerate() {

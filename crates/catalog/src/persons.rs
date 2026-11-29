@@ -818,8 +818,7 @@ impl Catalog {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, asset_id, embedding
              FROM asset_face
-             WHERE person_id IS NULL AND user_assigned = 0 AND embedding IS NOT NULL
-               AND {GROUPABLE_FACE_SQL}
+             WHERE {UNGROUPED_FACE_SQL} AND {GROUPABLE_FACE_SQL}
              ORDER BY score DESC, id ASC"
         ))?;
         let rows = stmt.query_map(params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX], |r| {
@@ -833,6 +832,19 @@ impl Catalog {
             }
         }
         Ok(faces)
+    }
+
+    /// Whether [`Catalog::ungrouped_face_embeddings`] has anything to return, without reading the
+    /// embeddings.
+    pub fn has_ungrouped_face_embeddings(&self) -> Result<bool, CatalogError> {
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM asset_face
+                                WHERE {UNGROUPED_FACE_SQL} AND {GROUPABLE_FACE_SQL})"
+            ),
+            params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX],
+            |r| r.get(0),
+        )?)
     }
 
     /// Returns all asset IDs that have detected faces missing face embeddings.
@@ -853,6 +865,10 @@ impl Catalog {
 pub fn person_pair(x: PersonId, y: PersonId) -> (PersonId, PersonId) {
     (x.min(y), x.max(y))
 }
+
+/// The rows of `asset_face` with a stored embedding still to group.
+const UNGROUPED_FACE_SQL: &str =
+    "person_id IS NULL AND user_assigned = 0 AND embedding IS NOT NULL";
 
 /// The rows of `asset_face` that grouping looks at: [`is_groupable_face`] outside drawn images.
 /// Bind [`GROUP_MIN_SCORE`] to `?1` and [`GROUP_MIN_SIDE_PX`] to `?2`.

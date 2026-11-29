@@ -309,10 +309,11 @@ impl PhotosortApp {
         } else if app
             .catalog
             .as_ref()
-            .is_some_and(|c| c.ungrouped_face_embeddings().is_ok_and(|f| !f.is_empty()))
+            .is_some_and(|c| c.has_ungrouped_face_embeddings().unwrap_or(false))
         {
             // A regroup cancelled or closed midway leaves faces without a person: finish it.
-            app.start_face_grouping(&cc.egui_ctx);
+            // Stored vectors only: starting the app never analyzes photos on its own.
+            app.start_face_grouping(&cc.egui_ctx, true);
         }
         app
     }
@@ -1034,7 +1035,7 @@ impl PhotosortApp {
                         finished_face_group = true;
                         needs_full_reload = true;
                         self.status_notice = Some(if total == 0 {
-                            "Todos los rostros detectados ya tienen vector y grupo".into()
+                            "No había rostros que agrupar".into()
                         } else {
                             let prefix = if stopped {
                                 "Agrupación cancelada"
@@ -1328,7 +1329,8 @@ impl PhotosortApp {
         }
     }
 
-    fn start_face_grouping(&mut self, ctx: &egui::Context) {
+    /// `stored_only` groups the saved face vectors without loading the model or opening photos.
+    fn start_face_grouping(&mut self, ctx: &egui::Context, stored_only: bool) {
         if self.face_group_worker.is_some() {
             return;
         }
@@ -1341,10 +1343,16 @@ impl PhotosortApp {
             self.status_notice = Some(format!("Espera a que termine {task}"));
             return;
         }
-        let Some(models_dir) = self.settings.vision_models_dir.clone() else {
-            self.status_notice =
-                Some("Falta la carpeta de modelos de visión; configúrala en Configuración".into());
-            return;
+        let models_dir = if stored_only {
+            None
+        } else {
+            let Some(dir) = self.settings.vision_models_dir.clone() else {
+                self.status_notice = Some(
+                    "Falta la carpeta de modelos de visión; configúrala en Configuración".into(),
+                );
+                return;
+            };
+            Some(dir)
         };
         let roots = self.settings.valid_roots();
         match settings::db_dest_path(&self.data_dir, &roots) {
@@ -1352,12 +1360,12 @@ impl PhotosortApp {
                 let ctx_clone = ctx.clone();
                 let notify: Notify = Arc::new(move || ctx_clone.request_repaint());
                 self.settings_state.face_grouping = Some((0, 0));
-                self.face_group_worker = Some(FaceGroupWorker::start(
-                    db,
-                    models_dir,
-                    self.settings.ocr_device,
-                    Some(notify),
-                ));
+                self.face_group_worker = Some(match models_dir {
+                    Some(dir) => {
+                        FaceGroupWorker::start(db, dir, self.settings.ocr_device, Some(notify))
+                    }
+                    None => FaceGroupWorker::start_stored_only(db, Some(notify)),
+                });
                 self.sync_engine_yield();
             }
             Err(e) => self.banner_error = Some(e.to_string()),
@@ -1371,11 +1379,6 @@ impl PhotosortApp {
             self.status_notice = Some(format!("Espera a que termine {task}"));
             return;
         }
-        if self.settings.vision_models_dir.is_none() {
-            self.status_notice =
-                Some("Falta la carpeta de modelos de visión; configúrala en Configuración".into());
-            return;
-        }
         let Some(cat) = &mut self.catalog else {
             return;
         };
@@ -1385,7 +1388,7 @@ impl PhotosortApp {
         }
         self.forget_person_ids();
         self.reload_catalog();
-        self.start_face_grouping(ctx);
+        self.start_face_grouping(ctx, true);
     }
 
     /// After persons are deleted: SQLite may give their ids to new ones.
@@ -2709,7 +2712,7 @@ impl PhotosortApp {
                     self.reload_catalog();
                 }
                 if outcome.start_face_grouping {
-                    self.start_face_grouping(&ctx);
+                    self.start_face_grouping(&ctx, false);
                 }
                 if outcome.settings_changed {
                     self.save_settings_and_sync_engine();

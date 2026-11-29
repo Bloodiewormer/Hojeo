@@ -1130,6 +1130,33 @@ fn regrouping_never_touches_the_persons_the_user_decided_on() {
 }
 
 #[test]
+fn only_stored_faces_that_grouping_would_take_count_as_ungrouped() {
+    let mut s = setup(&[("a.jpg", b"1")]);
+    let face = faces_in_one_photo(&mut s, "a.jpg", 1)[0];
+    let asset = s.asset("a.jpg");
+    let pending = |s: &Setup| s.cat.has_ungrouped_face_embeddings().unwrap();
+    assert!(!pending(&s), "no embedding yet");
+
+    person_of(&mut s, face, &unit_vector_128(0), 0.5);
+    assert!(!pending(&s), "already grouped");
+    s.cat.reset_automatic_face_grouping().unwrap();
+    assert!(pending(&s));
+
+    let manga = s
+        .cat
+        .label(LabelKind::Category, catalog::TYPE_MANGA)
+        .unwrap();
+    s.cat.accept(asset, manga).unwrap();
+    assert!(!pending(&s), "drawn images are not grouped");
+    s.cat.reject(asset, manga).unwrap();
+    assert!(pending(&s));
+
+    let person = person_of(&mut s, face, &unit_vector_128(0), 0.5);
+    s.cat.remove_asset_from_person(asset, person).unwrap();
+    assert!(!pending(&s), "removed by the user");
+}
+
+#[test]
 fn regrouping_only_clears_faces_that_grouping_will_take_again() {
     let mut s = setup(&[("a.jpg", b"1"), ("b.jpg", b"2"), ("c.jpg", b"3")]);
     let a = faces_in_one_photo(&mut s, "a.jpg", 2);
