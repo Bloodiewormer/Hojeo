@@ -1371,7 +1371,7 @@ impl PhotosortApp {
             self.status_notice = Some(format!("Espera a que termine {task}"));
             return;
         }
-        if !self.demo_mode && self.settings.vision_models_dir.is_none() {
+        if self.settings.vision_models_dir.is_none() {
             self.status_notice =
                 Some("Falta la carpeta de modelos de visión; configúrala en Configuración".into());
             return;
@@ -2502,6 +2502,7 @@ impl PhotosortApp {
                         &self.thumb_textures,
                         self.settings.hide_person_questions,
                         self.face_group_worker.is_some(),
+                        self.demo_mode,
                     );
                     let mut catalog_mutated = false;
                     if let Some((pid, name)) = &outcome.renamed {

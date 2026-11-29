@@ -393,6 +393,7 @@ pub fn draw(
     thumb_textures: &HashMap<String, TextureHandle>,
     questions_hidden: bool,
     grouping: bool,
+    demo_mode: bool,
 ) -> PersonsOutcome {
     let mut outcome = PersonsOutcome::default();
 
@@ -437,8 +438,11 @@ pub fn draw(
                 });
             });
 
-            ui.add_space(theme::SPACE_SM);
-            draw_regroup(ui, palette, state, &mut outcome, grouping);
+            // The demo never starts the grouping worker: a regroup would leave faces without a person.
+            if !demo_mode {
+                ui.add_space(theme::SPACE_SM);
+                draw_regroup(ui, palette, state, &mut outcome, grouping);
+            }
             ui.add_space(theme::SPACE_MD);
 
             if !state.selected.is_empty() {
