@@ -21,10 +21,14 @@ pub struct PersonsViewState {
     pub naming_input: String,
     pub merge_conflict: Option<(PersonId, PersonId, String)>,
     pub postponed_persons: HashSet<PersonId>,
+    /// «Después» on the "same person?" card, as `person_pair` orders them.
+    pub postponed_pairs: HashSet<(PersonId, PersonId)>,
 }
 
-/// Faces shown on the naming card.
-const NAMING_SAMPLE_FACES: usize = 4;
+/// Faces a question card shows of each person it asks about.
+const SAMPLE_FACES: usize = 4;
+
+type PersonSample = (Person, Vec<FaceDetail>);
 
 /// What the person cards and the naming card show. Read from the catalog when it changes, so
 /// drawing them asks the database nothing.
@@ -32,13 +36,22 @@ const NAMING_SAMPLE_FACES: usize = 4;
 pub struct PersonCards {
     covers: HashMap<PersonId, FaceDetail>,
     /// The unnamed person to ask about, with its sample faces.
-    pub naming: Option<(Person, Vec<FaceDetail>)>,
+    pub naming: Option<PersonSample>,
+    /// Two persons to ask whether they are the same one; the first is the one to keep.
+    pub same: Option<[PersonSample; 2]>,
     /// Thumbnail of each photo those faces are cut from.
     pub thumbs: HashMap<AssetId, ThumbRequest>,
 }
 
 impl PersonCards {
-    pub fn load(cat: &Catalog, roots: &[PathBuf], postponed: &HashSet<PersonId>) -> Self {
+    /// `ask` is false when the user hid the questions: then none is looked for.
+    pub fn load(
+        cat: &Catalog,
+        roots: &[PathBuf],
+        persons: &[Person],
+        state: &PersonsViewState,
+        ask: bool,
+    ) -> Self {
         let mut cards = Self::default();
         // One query for every cover: a query per person took ~24 ms with 500 persons.
         for (face, path, sha256) in cat.person_covers_in_roots(roots).unwrap_or_default() {
@@ -51,18 +64,30 @@ impl PersonCards {
                 cards.covers.insert(pid, face);
             }
         }
+        if !ask {
+            return cards;
+        }
+        let sample = |p: Person| {
+            let mut faces = cat.person_faces_in_roots(p.id, roots).unwrap_or_default();
+            faces.truncate(SAMPLE_FACES);
+            (p, faces)
+        };
         cards.naming = cat
             .unnamed_persons_with_min_photos_in_roots(3, roots)
             .unwrap_or_default()
             .into_iter()
-            .find(|p| !postponed.contains(&p.id))
-            .map(|p| {
-                let mut faces = cat.person_faces_in_roots(p.id, roots).unwrap_or_default();
-                faces.truncate(NAMING_SAMPLE_FACES);
-                (p, faces)
-            });
-        let naming_faces = cards.naming.iter().flat_map(|(_, faces)| faces);
-        for face in naming_faces {
+            .find(|p| !state.postponed_persons.contains(&p.id))
+            .map(sample);
+        cards.same = cat
+            .same_person_candidate(persons, &state.postponed_pairs)
+            .unwrap_or_default()
+            .map(|(keep, other)| [sample(keep), sample(other)]);
+        let card_faces = cards
+            .naming
+            .iter()
+            .chain(cards.same.iter().flatten())
+            .flat_map(|(_, faces)| faces);
+        for face in card_faces {
             if !cards.thumbs.contains_key(&face.asset_id)
                 && let Ok(Some(entry)) = cat.entry_for_in_roots(face.asset_id, roots)
             {
@@ -88,6 +113,9 @@ pub struct PersonsOutcome {
     pub ignored: Option<PersonId>,
     pub postponed: Option<PersonId>,
     pub removed_asset: Option<(PersonId, AssetId)>,
+    pub not_same: Option<(PersonId, PersonId)>,
+    /// New value of the preference that hides the question cards.
+    pub hide_questions: Option<bool>,
     /// Photos whose face is on screen without its thumbnail yet: only these are asked for, since
     /// asking for every person's at once outgrows the texture cache and makes the faces flicker.
     pub wanted_thumbs: Vec<AssetId>,
@@ -215,6 +243,76 @@ pub fn draw_naming_card(
     outcome
 }
 
+/// Asks whether two persons are the same one. Yes merges the second into the first.
+fn draw_same_person_card(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    pair: &[PersonSample; 2],
+    state: &mut PersonsViewState,
+    outcome: &mut PersonsOutcome,
+    thumb_textures: &HashMap<String, TextureHandle>,
+    thumbs: &HashMap<AssetId, ThumbRequest>,
+) {
+    let [(keep, _), (other, _)] = pair;
+    Frame::new()
+        .fill(palette.bg_card.color32())
+        .stroke(Stroke::new(1.5, palette.accent.color32()))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(Margin::same(theme::SPACE_MD as i8))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("¿Son la misma persona?")
+                    .strong()
+                    .color(palette.text_primary.color32()),
+            );
+            ui.add_space(theme::SPACE_XS);
+            ui.horizontal_top(|ui| {
+                for (i, (person, faces)) in pair.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(theme::SPACE_XL);
+                    }
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            for face in faces {
+                                if draw_face_chip(ui, palette, face, thumb_textures, thumbs, 44.0) {
+                                    outcome.wanted_thumbs.push(face.asset_id);
+                                }
+                            }
+                        });
+                        draw_person_info(ui, palette, person);
+                    });
+                }
+            });
+            ui.add_space(theme::SPACE_XS);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::primary_button(palette, "Sí, es la misma"))
+                    .clicked()
+                {
+                    outcome.merged = Some((other.id, keep.id));
+                }
+                if ui
+                    .button("No")
+                    .on_hover_text("Son personas distintas: no volver a preguntar por ellas")
+                    .clicked()
+                {
+                    outcome.not_same = Some((keep.id, other.id));
+                }
+                if ui
+                    .button("Después")
+                    .on_hover_text("Vuelve a preguntar en la próxima sesión")
+                    .clicked()
+                {
+                    state
+                        .postponed_pairs
+                        .insert(catalog::person_pair(keep.id, other.id));
+                    // Only tells the caller to reload the cards; the pair is already postponed.
+                    outcome.postponed = Some(other.id);
+                }
+            });
+        });
+}
+
 /// Returns true when the chip is on screen but its thumbnail is not loaded yet.
 fn draw_face_chip(
     ui: &mut egui::Ui,
@@ -281,6 +379,7 @@ fn draw_face_chip(
     texture.is_none() && ui.is_rect_visible(rect)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -289,6 +388,7 @@ pub fn draw(
     all: &[Person],
     cards: &PersonCards,
     thumb_textures: &HashMap<String, TextureHandle>,
+    questions_hidden: bool,
 ) -> PersonsOutcome {
     let mut outcome = PersonsOutcome::default();
 
@@ -321,6 +421,15 @@ pub fn draw(
                         ),
                         "Filtrar personas",
                     );
+                    ui.add_space(theme::SPACE_MD);
+                    let label = if questions_hidden {
+                        "Mostrar preguntas"
+                    } else {
+                        "Ocultar preguntas"
+                    };
+                    if ui.button(label).clicked() {
+                        outcome.hide_questions = Some(!questions_hidden);
+                    }
                 });
             });
 
@@ -418,6 +527,19 @@ pub fn draw(
                 if card_outcome.postponed.is_some() {
                     outcome.postponed = card_outcome.postponed;
                 }
+                ui.add_space(theme::SPACE_MD);
+            }
+
+            if let Some(pair) = &cards.same {
+                draw_same_person_card(
+                    ui,
+                    palette,
+                    pair,
+                    state,
+                    &mut outcome,
+                    thumb_textures,
+                    &cards.thumbs,
+                );
                 ui.add_space(theme::SPACE_MD);
             }
 

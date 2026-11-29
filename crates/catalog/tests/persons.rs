@@ -2,10 +2,11 @@
 #![allow(clippy::disallowed_methods)]
 
 use catalog::{
-    AssetId, Catalog, DetectedFace, EMBEDDING_DIM, LabelKind, SIGLIP2_MODEL_ID,
-    cosine_similarity_128,
+    AssetId, Catalog, DetectedFace, EMBEDDING_DIM, LabelKind, PersonId, SIGLIP2_MODEL_ID,
+    cosine_similarity_128, person_pair,
 };
 use fsguard::{DestPath, LibraryRoot, ensure_writable};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -808,4 +809,118 @@ fn cover_ties_go_to_the_lowest_face_id() {
     assert_eq!(persons[0].cover_face_id, Some(first));
     let covers = s.cat.person_covers_in_roots(&s.roots()).unwrap();
     assert_eq!(covers[0].0.id, first);
+}
+
+/// One photo and one face per vector; with threshold 1.0 every face is a person of its own.
+fn one_person_per_vector(vectors: &[[f32; 128]]) -> (Setup, Vec<PersonId>) {
+    let files: Vec<(String, [u8; 1])> = (0..vectors.len())
+        .map(|i| (format!("{i}.jpg"), [i as u8]))
+        .collect();
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let mut s = setup(&files);
+    let emb = vec![0.0f32; EMBEDDING_DIM];
+    let mut persons = Vec::new();
+    for (i, vector) in vectors.iter().enumerate() {
+        let asset = s.asset(&format!("{i}.jpg"));
+        let face = [DetectedFace::new([10.0, 10.0, 100.0, 100.0], 0.95)];
+        s.cat
+            .save_vision_result(asset, SIGLIP2_MODEL_ID, &emb, &face)
+            .unwrap();
+        let face = s.cat.asset_face_details(asset).unwrap()[0].id;
+        persons.push(s.cat.group_face(face, vector, 1.0).unwrap().unwrap());
+    }
+    (s, persons)
+}
+
+/// Unit vector with cosine similarity `sim` to `unit_vector_128(0)`, leaning on `axis`.
+fn at_similarity(sim: f32, axis: usize) -> [f32; 128] {
+    blended_vector_128(0, axis, sim, (1.0 - sim * sim).sqrt())
+}
+
+fn candidate(s: &Setup, postponed: &HashSet<(PersonId, PersonId)>) -> Option<[PersonId; 2]> {
+    s.cat
+        .same_person_candidate(
+            &s.cat.list_persons_in_roots(true, &s.roots()).unwrap(),
+            postponed,
+        )
+        .unwrap()
+        .map(|(keep, other)| [keep.id, other.id])
+}
+
+#[test]
+fn same_person_candidate_stays_in_the_similarity_window() {
+    // Too different: not asked about.
+    let (s, _) = one_person_per_vector(&[unit_vector_128(0), at_similarity(0.30, 1)]);
+    assert_eq!(candidate(&s, &HashSet::new()), None);
+
+    // Above the grouping threshold still asks: centroids drift apart from earlier persons.
+    let (s, p) = one_person_per_vector(&[
+        unit_vector_128(0),
+        at_similarity(0.6, 1),
+        unit_vector_128(2),
+    ]);
+    assert_eq!(candidate(&s, &HashSet::new()), Some([p[0], p[1]]));
+
+    // The most similar inside the window wins.
+    let (mut s, p) = one_person_per_vector(&[
+        unit_vector_128(0),
+        at_similarity(0.40, 1),
+        at_similarity(0.45, 2),
+        at_similarity(0.30, 3),
+    ]);
+    assert_eq!(candidate(&s, &HashSet::new()), Some([p[0], p[2]]));
+
+    // The named person is the one kept, and two different names are not asked about.
+    s.cat.rename_person(p[2], Some("Ana")).unwrap();
+    assert_eq!(candidate(&s, &HashSet::new()), Some([p[2], p[0]]));
+    s.cat.rename_person(p[0], Some("Luis")).unwrap();
+    assert_eq!(candidate(&s, &HashSet::new()), Some([p[0], p[1]]));
+
+    s.cat.set_person_ignored(p[1], true).unwrap();
+    assert_eq!(candidate(&s, &HashSet::new()), None);
+}
+
+#[test]
+fn same_person_candidate_skips_pairs_answered_no_or_postponed() {
+    let (mut s, p) = one_person_per_vector(&[
+        unit_vector_128(0),
+        at_similarity(0.45, 1),
+        at_similarity(0.40, 2),
+    ]);
+    assert_eq!(candidate(&s, &HashSet::new()), Some([p[0], p[1]]));
+    let postponed = HashSet::from([person_pair(p[1], p[0])]);
+    assert_eq!(candidate(&s, &postponed), Some([p[0], p[2]]));
+
+    // Either order, and answering twice is harmless.
+    s.cat.mark_persons_not_same(p[1], p[0]).unwrap();
+    s.cat.mark_persons_not_same(p[0], p[1]).unwrap();
+    assert_eq!(candidate(&s, &HashSet::new()), Some([p[0], p[2]]));
+    s.cat.mark_persons_not_same(p[0], p[2]).unwrap();
+    assert_eq!(candidate(&s, &HashSet::new()), None);
+}
+
+#[test]
+fn merging_persons_keeps_not_same_answers_on_the_merged_person() {
+    // The third is similar enough to the first, and to the first two merged.
+    let mut third = unit_vector_128(2);
+    (third[0], third[1], third[2]) = (0.4, 0.2, 0.8f32.sqrt());
+    let vectors = [unit_vector_128(0), unit_vector_128(1), third];
+
+    let (mut s, p) = one_person_per_vector(&vectors);
+    s.cat.merge_persons(p[1], p[0]).unwrap();
+    assert_eq!(candidate(&s, &HashSet::new()), Some([p[0], p[2]]));
+
+    // The second is not the third; the user merges it into the first despite an earlier "no".
+    let (mut s, p) = one_person_per_vector(&vectors);
+    s.cat.mark_persons_not_same(p[1], p[2]).unwrap();
+    s.cat.mark_persons_not_same(p[0], p[1]).unwrap();
+    s.cat.merge_persons(p[1], p[0]).unwrap();
+    assert_eq!(candidate(&s, &HashSet::new()), None);
+
+    // Merging the two sides of an answered pair leaves nothing behind that blocks later merges.
+    s.cat.merge_persons(p[2], p[0]).unwrap();
+    assert_eq!(candidate(&s, &HashSet::new()), None);
 }
