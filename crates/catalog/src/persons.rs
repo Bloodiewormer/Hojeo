@@ -351,8 +351,9 @@ impl Catalog {
 
     /// Merges `source` person into `target` person.
     ///
-    /// Reassigns all faces of `source` to `target`. If `target` was unnamed and `source` had a name,
-    /// preserves `source`'s name on `target`. Then deletes `source`.
+    /// Reassigns all faces of `source` to `target` and marks the faces of both as user-assigned, so
+    /// a regroup never splits what the user joined. If `target` was unnamed and `source` had a
+    /// name, preserves `source`'s name on `target`. Then deletes `source`.
     pub fn merge_persons(
         &mut self,
         source: PersonId,
@@ -389,7 +390,7 @@ impl Catalog {
         }
 
         tx.execute(
-            "UPDATE asset_face SET person_id = ?1, user_assigned = 1 WHERE person_id = ?2",
+            "UPDATE asset_face SET person_id = ?1, user_assigned = 1 WHERE person_id IN (?1, ?2)",
             params![target.0, source.0],
         )?;
         // Who was not `source` is not `target` either. Deleting `source` drops its own rows.
@@ -772,46 +773,36 @@ impl Catalog {
         Ok(())
     }
 
-    /// Undoes the automatic assignments so grouping can run again with the stored embeddings.
+    /// Undoes the automatic assignments of the persons the user has not touched, so grouping can
+    /// run again with the stored embeddings, and deletes those left without faces.
     ///
-    /// User-assigned faces (including removals) are not touched. A person the user decided on
-    /// (named, hidden, ignored or with a user-assigned face) also keeps its best automatic face:
-    /// naming, hiding and merging into it do not mark its faces, so without that one the name or
-    /// the choice would be left with nothing for the other faces to come back to. Persons left
-    /// without faces and without a name are deleted.
+    /// A touched person (not in [`UNTOUCHED_PERSON_SQL`]) keeps all its faces. Faces that grouping
+    /// would not take again (not groupable, in drawn images or without embedding) stay put.
     pub fn reset_automatic_face_grouping(&mut self) -> Result<(), CatalogError> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
-            "WITH decided AS (
-                 SELECT id FROM person p
-                 WHERE trim(coalesce(name, '')) <> '' OR hidden = 1 OR ignored = 1
-                    OR EXISTS (SELECT 1 FROM asset_face u
-                               WHERE u.person_id = p.id AND u.user_assigned = 1)),
-             anchor AS (
-                 SELECT id FROM (
-                     SELECT id, ROW_NUMBER() OVER (
-                         PARTITION BY person_id
-                         ORDER BY embedding IS NULL, score DESC, id ASC) AS rank
-                     FROM asset_face
-                     WHERE user_assigned = 0 AND person_id IN (SELECT id FROM decided))
-                 WHERE rank = 1)
-             UPDATE asset_face SET person_id = NULL, similarity = NULL
-             WHERE user_assigned = 0 AND id NOT IN (SELECT id FROM anchor)",
-            [],
+            &format!(
+                "UPDATE asset_face SET person_id = NULL, similarity = NULL
+                 WHERE user_assigned = 0 AND embedding IS NOT NULL AND {GROUPABLE_FACE_SQL}
+                   AND person_id IN ({UNTOUCHED_PERSON_SQL})"
+            ),
+            params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX],
         )?;
         tx.execute(
-            "DELETE FROM person
-             WHERE trim(coalesce(name, '')) = ''
-               AND id NOT IN (SELECT person_id FROM asset_face WHERE person_id IS NOT NULL)",
+            &format!(
+                "DELETE FROM person
+                 WHERE id IN ({UNTOUCHED_PERSON_SQL})
+                   AND id NOT IN (SELECT person_id FROM asset_face WHERE person_id IS NOT NULL)"
+            ),
             [],
         )?;
-        let kept: Vec<i64> = tx
-            .prepare("SELECT id FROM person")?
+        let changed: Vec<i64> = tx
+            .prepare(UNTOUCHED_PERSON_SQL)?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        for person in kept {
+        for person in changed {
             recompute_person_centroid(&tx, person)?;
         }
         tx.commit()?;
@@ -831,7 +822,7 @@ impl Catalog {
                AND {GROUPABLE_FACE_SQL}
              ORDER BY score DESC, id ASC"
         ))?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX], |r| {
             Ok((r.get(0)?, AssetId(r.get(1)?), r.get::<_, Vec<u8>>(2)?))
         })?;
         let mut faces = Vec::new();
@@ -864,10 +855,18 @@ pub fn person_pair(x: PersonId, y: PersonId) -> (PersonId, PersonId) {
 }
 
 /// The rows of `asset_face` that grouping looks at: [`is_groupable_face`] outside drawn images.
-const GROUPABLE_FACE_SQL: &str = "score >= 0.9 AND min(x2 - x1, y2 - y1) >= 40
+/// Bind [`GROUP_MIN_SCORE`] to `?1` and [`GROUP_MIN_SIDE_PX`] to `?2`.
+const GROUPABLE_FACE_SQL: &str = "score >= ?1 AND min(x2 - x1, y2 - y1) >= ?2
     AND asset_id NOT IN (SELECT al.asset_id FROM asset_label al JOIN label l ON l.id = al.label_id
                          WHERE l.kind = 'category' AND l.name IN ('Manga', 'Ilustración')
                            AND al.status <> 'rejected')";
+
+/// Ids of the persons the user never decided anything about: no name, not hidden or ignored, no
+/// user-assigned face and no answer to «¿Son la misma persona?».
+const UNTOUCHED_PERSON_SQL: &str = "SELECT id FROM person p
+    WHERE trim(coalesce(name, '')) = '' AND hidden = 0 AND ignored = 0
+      AND NOT EXISTS (SELECT 1 FROM asset_face u WHERE u.person_id = p.id AND u.user_assigned = 1)
+      AND NOT EXISTS (SELECT 1 FROM person_not_same n WHERE p.id IN (n.a, n.b))";
 
 /// Numbered placeholders for `roots`, so one query can repeat them and bind each root once.
 fn root_marks(roots: &[PathBuf]) -> String {

@@ -1042,100 +1042,118 @@ fn hand_added_faces_that_look_different_do_not_freeze_a_person() {
 }
 
 #[test]
-fn regrouping_drops_only_automatic_assignments_and_keeps_user_decisions() {
+fn regrouping_never_touches_the_persons_the_user_decided_on() {
     let mut s = setup(&[("a.jpg", b"1")]);
-    let faces = faces_in_one_photo(&mut s, "a.jpg", 14);
-    // Faces 0..3, 3..6, ... are one identity each. 12 and 13 are another look of the fourth:
-    // too unlike it to be grouped automatically (0.45), so only the user brings them together.
-    let other_look = blended_vector_128(3, 4, 0.55, (1.0f32 - 0.55 * 0.55).sqrt());
-    let embeddings: Vec<[f32; 128]> = (0..14)
-        .map(|i| {
-            let look = if i < 12 {
-                unit_vector_128(i / 3)
-            } else {
-                other_look
-            };
-            face_of(&look, 0.9, 20 + i)
-        })
+    // Nine identities with two faces each, so every one is a person of two automatic faces.
+    let faces = faces_in_one_photo(&mut s, "a.jpg", 18);
+    let embeddings: Vec<[f32; 128]> = (0..18)
+        .map(|i| face_of(&unit_vector_128(i / 2), 0.9, 20 + i))
         .collect();
     let threshold = catalog::SFACE_SIMILARITY_THRESHOLD;
-    let persons: Vec<_> = (0..14)
+    let persons: Vec<_> = (0..18)
         .map(|i| person_of(&mut s, faces[i], &embeddings[i], threshold))
         .collect();
-    let (named, hidden, ignored, plain) = (persons[0], persons[3], persons[6], persons[9]);
-    let merged_target = persons[12];
+    let [
+        named,
+        target,
+        source,
+        no_a,
+        no_b,
+        hidden,
+        ignored,
+        pinned,
+        plain,
+    ] = std::array::from_fn(|i| persons[2 * i]);
+
     s.cat.rename_person(named, Some("Ana")).unwrap();
+    s.cat.merge_persons(source, target).unwrap();
+    s.cat.mark_persons_not_same(no_a, no_b).unwrap();
     s.cat.set_person_hidden(hidden, true).unwrap();
     s.cat.set_person_ignored(ignored, true).unwrap();
-    // The user pins one face of the plain group to the other look, and one face of Ana.
     s.cat
-        .assign_face_to_person(faces[11], merged_target, true)
+        .assign_face_to_person(faces[14], pinned, true)
         .unwrap();
-    s.cat.assign_face_to_person(faces[2], named, true).unwrap();
-    let alone = s.cat.create_person(Some("Sin fotos")).unwrap();
+    let named_empty = s.cat.create_person(Some("Sin fotos")).unwrap();
+    let hidden_empty = s.cat.create_person(None).unwrap();
+    s.cat.set_person_hidden(hidden_empty, true).unwrap();
     let empty = s.cat.create_person(None).unwrap();
 
-    let state = |s: &Setup| {
-        let all = s.cat.asset_face_details(s.asset("a.jpg")).unwrap();
-        faces
-            .iter()
-            .map(|id| all.iter().find(|f| f.id == *id).unwrap().clone())
-            .collect::<Vec<_>>()
-    };
+    let state = |s: &Setup| s.cat.asset_face_details(s.asset("a.jpg")).unwrap();
+    let before = state(&s);
+    // Merging locks the faces of both sides, also the ones the target already had.
+    let merged_and_locked =
+        |f: &catalog::FaceDetail| f.person_id == Some(target) && f.user_assigned;
+    assert!(before[2..6].iter().all(merged_and_locked));
 
     s.cat.reset_automatic_face_grouping().unwrap();
 
     let after = state(&s);
-    assert!(after.iter().all(|f| f.has_embedding), "embeddings are kept");
-    // User-assigned faces stay put and stay locked.
-    for (i, person) in [(2, named), (11, merged_target)] {
-        assert_eq!(after[i].person_id, Some(person));
-        assert!(after[i].user_assigned);
+    assert_eq!(after[..16], before[..16]);
+    for face in &after[16..] {
+        assert_eq!((face.person_id, face.similarity), (None, None));
+        assert!(face.has_embedding, "embeddings are kept");
     }
-    // Each group the user decided on keeps its best automatic face, still automatic.
-    for (i, person) in [(0, named), (3, hidden), (6, ignored), (12, merged_target)] {
-        assert_eq!(after[i].person_id, Some(person), "anchor {i}");
-        assert!(!after[i].user_assigned);
+    for kept in [
+        named,
+        target,
+        no_a,
+        no_b,
+        hidden,
+        ignored,
+        pinned,
+        named_empty,
+        hidden_empty,
+    ] {
+        assert!(s.cat.get_person(kept).unwrap().is_some(), "{kept:?}");
     }
-    for i in [1, 4, 5, 7, 8, 9, 10, 13] {
-        assert_eq!(after[i].person_id, None, "face {i}");
-        assert_eq!(after[i].similarity, None);
-    }
-    assert_eq!(
-        s.cat.get_person(named).unwrap().unwrap().name.as_deref(),
-        Some("Ana")
-    );
-    assert!(s.cat.get_person(hidden).unwrap().unwrap().hidden);
-    assert!(s.cat.get_person(ignored).unwrap().unwrap().ignored);
-    assert!(s.cat.get_person(alone).unwrap().is_some());
     assert!(s.cat.get_person(plain).unwrap().is_none());
     assert!(s.cat.get_person(empty).unwrap().is_none());
+    let not_same: Vec<(i64, i64)> = rusqlite::Connection::open(s._db.as_path())
+        .unwrap()
+        .prepare("SELECT a, b FROM person_not_same")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(not_same, [(no_a.0, no_b.0)]);
 
     let pending = s.cat.ungrouped_face_embeddings().unwrap();
-    assert_eq!(pending.len(), 8);
+    assert_eq!(pending.len(), 2);
     for (face, _, embedding) in pending {
         s.cat.group_face(face, &embedding, threshold).unwrap();
     }
     let regrouped = state(&s);
-    assert_eq!(regrouped[1].person_id, Some(named));
-    assert_eq!(regrouped[4].person_id, Some(hidden));
-    assert_eq!(regrouped[7].person_id, Some(ignored));
-    assert_eq!(regrouped[13].person_id, Some(merged_target));
-    assert_eq!(regrouped[9].person_id, regrouped[10].person_id);
+    assert!(regrouped[16].person_id.is_some());
+    assert_eq!(regrouped[16].person_id, regrouped[17].person_id);
     assert!(s.cat.ungrouped_face_embeddings().unwrap().is_empty());
 }
 
 #[test]
-fn removed_faces_and_drawn_photos_are_not_pending_after_regrouping() {
-    let mut s = setup(&[("a.jpg", b"1"), ("b.jpg", b"2")]);
+fn regrouping_only_clears_faces_that_grouping_will_take_again() {
+    let mut s = setup(&[("a.jpg", b"1"), ("b.jpg", b"2"), ("c.jpg", b"3")]);
     let a = faces_in_one_photo(&mut s, "a.jpg", 2);
     let b = faces_in_one_photo(&mut s, "b.jpg", 1);
+    // One face within today's limits (below the first ones, 0.9 and 40 px) and one outside.
+    let c = s.asset("c.jpg");
+    let c_faces = [
+        DetectedFace::new([10.0, 10.0, 45.0, 45.0], 0.85),
+        DetectedFace::new([10.0, 10.0, 100.0, 100.0], 0.75),
+    ];
+    s.cat
+        .save_vision_result(c, SIGLIP2_MODEL_ID, &vec![0.0; EMBEDDING_DIM], &c_faces)
+        .unwrap();
+    let details = s.cat.asset_face_details(c).unwrap();
+    let c_ids: Vec<i64> = details.iter().map(|f| f.id).collect();
+
     let person = person_of(&mut s, a[0], &unit_vector_128(0), 0.5);
-    person_of(&mut s, b[0], &unit_vector_128(2), 0.5);
+    let drawn = person_of(&mut s, b[0], &unit_vector_128(2), 0.5);
     s.cat
         .remove_asset_from_person(s.asset("a.jpg"), person)
         .unwrap();
     person_of(&mut s, a[1], &unit_vector_128(1), 0.5);
+    person_of(&mut s, c_ids[0], &unit_vector_128(3), 0.5);
+    let unclear = person_of(&mut s, c_ids[1], &unit_vector_128(4), 0.5);
     let manga = s
         .cat
         .label(LabelKind::Category, catalog::TYPE_MANGA)
@@ -1144,12 +1162,16 @@ fn removed_faces_and_drawn_photos_are_not_pending_after_regrouping() {
 
     s.cat.reset_automatic_face_grouping().unwrap();
 
-    let pending: Vec<i64> = s
+    let mut pending: Vec<i64> = s
         .cat
         .ungrouped_face_embeddings()
         .unwrap()
         .iter()
         .map(|(face, _, _)| *face)
         .collect();
-    assert_eq!(pending, [a[1]]);
+    pending.sort_unstable();
+    assert_eq!(pending, [a[1], c_ids[0]]);
+    let person_now = |asset, i: usize| s.cat.asset_face_details(asset).unwrap()[i].person_id;
+    assert_eq!(person_now(s.asset("b.jpg"), 0), Some(drawn));
+    assert_eq!(person_now(c, 1), Some(unclear));
 }

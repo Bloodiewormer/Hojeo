@@ -635,7 +635,7 @@ fn draw_regroup(
     } else if !state.confirm_regroup {
         if ui
             .button("Reagrupar caras automáticas")
-            .on_hover_text("Rehace los grupos que formó la app, por si mezclan personas distintas")
+            .on_hover_text("Rehace los grupos que no has tocado, por si mezclan personas distintas")
             .clicked()
         {
             state.confirm_regroup = true;
@@ -649,12 +649,13 @@ fn draw_regroup(
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    "¿Reagrupar las caras automáticas? La app deshace sus propias asignaciones y \
-                     vuelve a agrupar esas caras. Se conserva lo que uniste o quitaste a mano. Las \
-                     personas con nombre, ocultas, ignoradas o unidas por ti conservan además su \
-                     mejor cara como referencia; el resto de sus caras puede acabar en otros \
-                     grupos. Los demás grupos sin nombre se rehacen. Las etiquetas y los archivos \
-                     originales no cambian. Esto no se puede deshacer.",
+                    "¿Reagrupar las caras automáticas? La app deshace y vuelve a formar solo los \
+                     grupos que no has tocado. Se conservan, con todas sus caras, las personas con \
+                     nombre, ocultas, ignoradas, unidas por ti, con caras fijadas a mano o por las \
+                     que respondiste «¿Son la misma persona?»; también tus respuestas y las caras \
+                     que quitaste. Pueden recibir caras de los grupos rehechos. Si un grupo con \
+                     nombre mezcla personas, límpialo a mano con «Quitar». Las etiquetas y los \
+                     archivos originales no cambian. Esto no se puede deshacer.",
                 );
                 ui.add_space(theme::SPACE_XS);
                 ui.horizontal(|ui| {
