@@ -1012,6 +1012,36 @@ fn one_person_with_natural_spread_stays_in_one_group() {
 }
 
 #[test]
+fn hand_added_faces_that_look_different_do_not_freeze_a_person() {
+    let mut s = setup(&[("a.jpg", b"1")]);
+    let faces = faces_in_one_photo(&mut s, "a.jpg", 15);
+    let now = unit_vector_128(0);
+    // The same person as a child: only 0.3 like the photos of today.
+    let child = blended_vector_128(0, 1, 0.3, (1.0f32 - 0.3 * 0.3).sqrt());
+
+    let person = person_of(&mut s, faces[0], &face_of(&now, 0.9, 10), 0.4);
+    for (i, face) in faces.iter().enumerate().take(4).skip(1) {
+        let joined = person_of(&mut s, *face, &face_of(&now, 0.9, 10 + i), 0.4);
+        assert_eq!(joined, person);
+    }
+    // Added by hand: eight of twelve, so counted together only a third would look like today.
+    for (i, face) in faces.iter().enumerate().take(12).skip(4) {
+        person_of(&mut s, *face, &face_of(&child, 0.9, 10 + i), 1.01);
+        s.cat.assign_face_to_person(*face, person, true).unwrap();
+    }
+
+    // Like the automatic faces only, then like the manual ones only.
+    let adult = person_of(&mut s, faces[12], &face_of(&now, 0.9, 30), 0.4);
+    assert_eq!(adult, person);
+    let young = person_of(&mut s, faces[13], &face_of(&child, 0.9, 31), 0.4);
+    assert_eq!(young, person);
+    // Close enough to the centroid, but like neither set of faces.
+    let between = blended_vector_128(0, 1, 1.0, 1.0);
+    let other = person_of(&mut s, faces[14], &face_of(&between, 0.45, 32), 0.4);
+    assert_ne!(other, person);
+}
+
+#[test]
 fn regrouping_drops_only_automatic_assignments_and_keeps_user_decisions() {
     let mut s = setup(&[("a.jpg", b"1")]);
     let faces = faces_in_one_photo(&mut s, "a.jpg", 14);

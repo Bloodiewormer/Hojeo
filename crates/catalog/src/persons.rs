@@ -111,12 +111,16 @@ pub fn cosine_similarity_128(a: &[f32; 128], b: &[f32; 128]) -> f32 {
     dot.clamp(-1.0, 1.0)
 }
 
-/// Whether `embedding` looks like the faces of `person_id` and not only like their average: at
-/// least three in four of the faces behind its centroid must reach [`MEMBER_SIMILARITY`].
+/// Whether `embedding` looks like the faces of `person_id` and not only like their average: of
+/// the faces behind its centroid, at least three in four of the automatic ones, or of the
+/// user-assigned ones, must reach [`MEMBER_SIMILARITY`]. With none to compare, the centroid
+/// decides alone.
 ///
 /// The centroid alone chains two similar people: once it sits between them, faces of both pass.
 /// Three in four, not half, because in a group already 60/40 mixed the larger side would pass a
-/// median by itself, while a few hard poses or old photos still do not shut a person out.
+/// median by itself, while a few hard poses or old photos still do not shut a person out. The two
+/// sets are judged apart so that faces added by hand because they look different (childhood
+/// photos) do not stop the person from taking more like the ones the app grouped.
 /// Provisional until checked on the sample the user approved (docs/vision.md).
 fn resembles_members(
     conn: &rusqlite::Connection,
@@ -125,25 +129,27 @@ fn resembles_members(
     embedding: &[f32; 128],
 ) -> Result<bool, CatalogError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT embedding FROM asset_face
+        "SELECT embedding, user_assigned = 1 FROM asset_face
          WHERE person_id = ?1 AND id <> ?2 AND embedding IS NOT NULL
          ORDER BY score DESC, id ASC
          LIMIT ?3",
     )?;
     let rows = stmt.query_map(
         params![person_id, face_id, MAX_CENTROID_FACES as i64],
-        |r| r.get::<_, Vec<u8>>(0),
+        |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)),
     )?;
-    let (mut members, mut alike) = (0usize, 0usize);
+    // Indexed by `user_assigned`: automatic, then manual.
+    let (mut members, mut alike) = ([0usize; 2], [0usize; 2]);
     for row in rows {
-        if let Some(member) = decode_face_embedding(&row?) {
-            members += 1;
+        let (blob, manual) = row?;
+        if let Some(member) = decode_face_embedding(&blob) {
+            members[usize::from(manual)] += 1;
             if cosine_similarity_128(embedding, &member) >= MEMBER_SIMILARITY {
-                alike += 1;
+                alike[usize::from(manual)] += 1;
             }
         }
     }
-    Ok(alike * 4 >= members * 3)
+    Ok(members == [0, 0] || (0..2).any(|i| members[i] > 0 && alike[i] * 4 >= members[i] * 3))
 }
 
 /// Recomputes and stores the L2-normalized centroid for a single person using up to
