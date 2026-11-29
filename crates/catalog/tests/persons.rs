@@ -616,8 +616,8 @@ fn only_clear_faces_of_photos_are_grouped() {
     for (name, bbox, score) in [
         ("photo.jpg", [10.0, 10.0, 100.0, 100.0], 0.95),
         ("manga.jpg", [10.0, 10.0, 100.0, 100.0], 0.95),
-        ("blurry.jpg", [10.0, 10.0, 100.0, 100.0], 0.85),
-        ("tiny.jpg", [10.0, 10.0, 30.0, 30.0], 0.95),
+        ("blurry.jpg", [10.0, 10.0, 100.0, 100.0], 0.75),
+        ("tiny.jpg", [10.0, 10.0, 35.0, 35.0], 0.95),
     ] {
         let face = vec![DetectedFace::new(bbox, score)];
         s.cat
