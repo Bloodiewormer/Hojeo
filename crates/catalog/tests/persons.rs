@@ -609,6 +609,7 @@ fn multiple_faces_of_same_person_in_one_photo_count_as_one_photo_and_hidden_not_
 fn only_clear_faces_of_photos_are_grouped() {
     let mut s = setup(&[
         ("photo.jpg", b"1"),
+        ("side.jpg", b"5"),
         ("manga.jpg", b"2"),
         ("blurry.jpg", b"3"),
         ("tiny.jpg", b"4"),
@@ -616,6 +617,8 @@ fn only_clear_faces_of_photos_are_grouped() {
     let emb = vec![0.0f32; EMBEDDING_DIM];
     for (name, bbox, score) in [
         ("photo.jpg", [10.0, 10.0, 100.0, 100.0], 0.95),
+        // A turned or group-photo face: under the old 0.9 / 40 px limits, never embedded.
+        ("side.jpg", [10.0, 10.0, 45.0, 45.0], 0.85),
         ("manga.jpg", [10.0, 10.0, 100.0, 100.0], 0.95),
         ("blurry.jpg", [10.0, 10.0, 100.0, 100.0], 0.75),
         ("tiny.jpg", [10.0, 10.0, 35.0, 35.0], 0.95),
@@ -632,7 +635,7 @@ fn only_clear_faces_of_photos_are_grouped() {
     s.cat.accept(s.asset("manga.jpg"), manga).unwrap();
     assert_eq!(
         s.cat.assets_with_faces_needing_embeddings().unwrap(),
-        vec![s.asset("photo.jpg")]
+        vec![s.asset("photo.jpg"), s.asset("side.jpg")]
     );
 }
 
