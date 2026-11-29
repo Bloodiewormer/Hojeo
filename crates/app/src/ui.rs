@@ -115,6 +115,7 @@ pub struct PhotosortApp {
     vision_rank_worker: Option<VisionRankWorker>,
     near_dupes_worker: Option<NearDupesWorker>,
     face_group_worker: Option<FaceGroupWorker>,
+    /// The running grouping redoes outdated faces, which deletes persons.
     status_notice: Option<String>,
     banner_error: Option<String>,
 
@@ -1019,6 +1020,7 @@ impl PhotosortApp {
             }
         }
 
+        let mut persons_reset = false;
         if let Some(worker) = &self.face_group_worker {
             while let Some(ev) = worker.try_recv() {
                 match ev {
@@ -1062,6 +1064,10 @@ impl PhotosortApp {
                             notice
                         });
                     }
+                    FaceGroupEvent::PersonsReset => {
+                        persons_reset = true;
+                        needs_full_reload = true;
+                    }
                     FaceGroupEvent::Failed(err) => {
                         finished_face_group = true;
                         needs_full_reload = true;
@@ -1071,6 +1077,9 @@ impl PhotosortApp {
             }
         }
 
+        if persons_reset {
+            self.forget_person_ids();
+        }
         if finished_face_group {
             self.stop_face_grouping();
         }

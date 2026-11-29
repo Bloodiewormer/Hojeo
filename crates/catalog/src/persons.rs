@@ -22,10 +22,19 @@ pub fn is_groupable_face(score: f32, bbox: [f32; 4]) -> bool {
     score >= GROUP_MIN_SCORE && (bbox[2] - bbox[0]).min(bbox[3] - bbox[1]) >= GROUP_MIN_SIDE_PX
 }
 
+/// Smallest side, in pixels of the decode the embedding is computed from, of a face that is
+/// grouped: a smaller one is mostly upscaling, and SFace then matches glasses and head shape.
+/// UNCALIBRATED (docs/vision.md).
+pub const FACE_MIN_SRC_SIDE_PX: f32 = 64.0;
+/// Lowest «real human face» minus «something else» SigLIP 2 cosine of a face that is grouped.
+/// Below zero so only clear animals, drawings or objects are left out. UNCALIBRATED.
+pub const HUMAN_MIN_MARGIN: f32 = -0.02;
+
 /// Least similar two persons can be for the user to be asked whether they are the same one.
-const SAME_PERSON_MIN_SIMILARITY: f32 = 0.35;
+/// UNCALIBRATED.
+const SAME_PERSON_MIN_SIMILARITY: f32 = 0.45;
 /// Largest persons tried as one side of that question, so its cost stays linear in persons.
-const SAME_PERSON_ANCHORS: usize = 20;
+const SAME_PERSON_ANCHORS: usize = 200;
 
 /// Maximum number of highest-score face embeddings averaged to build a person's centroid.
 const MAX_CENTROID_FACES: usize = 64;
@@ -104,11 +113,14 @@ fn l2_normalize_128(v: &mut [f32; 128]) {
 }
 
 pub fn cosine_similarity_128(a: &[f32; 128], b: &[f32; 128]) -> f32 {
-    let mut dot = 0.0f32;
-    for i in 0..128 {
-        dot += a[i] * b[i];
+    // Eight independent sums, so the compiler can vectorize: a single running sum cannot be.
+    let mut lanes = [0.0f32; 8];
+    for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        for i in 0..8 {
+            lanes[i] += x[i] * y[i];
+        }
     }
-    dot.clamp(-1.0, 1.0)
+    lanes.iter().sum::<f32>().clamp(-1.0, 1.0)
 }
 
 /// Whether `embedding` looks like the faces of `person_id` and not only like their average: of
@@ -475,18 +487,17 @@ impl Catalog {
     }
 
     /// A pair of `persons` (largest first, as [`Catalog::list_persons_in_roots`] returns them) to
-    /// ask the user whether they are the same one: for the largest visible person that has one,
-    /// the most similar other visible one. Centroids above the grouping threshold count too: a
-    /// person's centroid can drift towards one created earlier, and nothing merges two persons.
-    /// Leaves out pairs answered "no", `postponed` pairs (ordered as [`person_pair`]) and two
-    /// different names, which the user already told apart. The first of the pair is the one to
-    /// keep.
+    /// ask the user whether they are the same one: the visible pair with the most similar
+    /// centroids among those with a side in the [`SAME_PERSON_ANCHORS`] largest. Centroids above
+    /// the grouping threshold count too: a person's centroid can drift towards one created
+    /// earlier, and nothing merges two persons. Leaves out pairs answered "no", `postponed` pairs
+    /// (ordered as [`person_pair`]) and two different names, which the user already told apart.
+    /// The first of the pair is the one to keep.
     pub fn same_person_candidate(
         &self,
         persons: &[Person],
         postponed: &HashSet<(PersonId, PersonId)>,
     ) -> Result<Option<(Person, Person)>, CatalogError> {
-        let persons: Vec<&Person> = persons.iter().filter(|p| !p.hidden && !p.ignored).collect();
         let mut centroids = HashMap::new();
         let mut stmt = self
             .conn
@@ -501,36 +512,31 @@ impl Catalog {
         let denied: HashSet<(PersonId, PersonId)> = stmt
             .query_map([], |r| Ok((PersonId(r.get(0)?), PersonId(r.get(1)?))))?
             .collect::<Result<_, _>>()?;
+        let persons: Vec<(&Person, [f32; 128])> = persons
+            .iter()
+            .filter(|p| !p.hidden && !p.ignored)
+            .filter_map(|p| Some((p, *centroids.get(&p.id)?)))
+            .collect();
 
-        let mut found = None;
-        for (i, anchor) in persons.iter().take(SAME_PERSON_ANCHORS).enumerate() {
-            let Some(centre) = centroids.get(&anchor.id) else {
-                continue;
-            };
-            let mut best: Option<(usize, f32)> = None;
-            for (j, other) in persons.iter().enumerate() {
-                let Some(centroid) = centroids.get(&other.id) else {
-                    continue;
-                };
+        let mut best: Option<(&Person, &Person, f32)> = None;
+        for (i, (anchor, centre)) in persons.iter().take(SAME_PERSON_ANCHORS).enumerate() {
+            for (other, centroid) in &persons[i + 1..] {
                 let sim = cosine_similarity_128(centre, centroid);
+                // The cheap tests first: almost no pair gets to the lookups.
+                if sim < SAME_PERSON_MIN_SIMILARITY || best.is_some_and(|(_, _, s)| sim <= s) {
+                    continue;
+                }
                 let pair = person_pair(anchor.id, other.id);
-                if i != j
-                    && sim >= SAME_PERSON_MIN_SIMILARITY
-                    && best.is_none_or(|(_, s)| sim > s)
-                    && !denied.contains(&pair)
+                if !denied.contains(&pair)
                     && !postponed.contains(&pair)
                     && (anchor.name.is_none() || other.name.is_none() || anchor.name == other.name)
                 {
-                    best = Some((j, sim));
+                    best = Some((anchor, other, sim));
                 }
             }
-            if let Some((j, _)) = best {
-                found = Some((i, j));
-                break;
-            }
         }
-        Ok(found.map(|(i, j)| {
-            let (anchor, other) = (persons[i].clone(), persons[j].clone());
+        Ok(best.map(|(anchor, other, _)| {
+            let (anchor, other) = (anchor.clone(), other.clone());
             if anchor.name.is_none() && other.name.is_some() {
                 (other, anchor)
             } else {
@@ -766,7 +772,8 @@ impl Catalog {
         tx.execute("DELETE FROM person", [])?;
         tx.execute(
             "UPDATE asset_face
-             SET person_id = NULL, user_assigned = 0, similarity = NULL, embedding = NULL",
+             SET person_id = NULL, user_assigned = 0, similarity = NULL, embedding = NULL,
+                 src_side = NULL, human_margin = NULL, embed_version = 1",
             [],
         )?;
         tx.commit()?;
@@ -776,8 +783,10 @@ impl Catalog {
     /// Undoes the automatic assignments of the persons the user has not touched, so grouping can
     /// run again with the stored embeddings, and deletes those left without faces.
     ///
-    /// A touched person (not in [`UNTOUCHED_PERSON_SQL`]) keeps all its faces. Faces that grouping
-    /// would not take again (not groupable, in drawn images or without embedding) stay put.
+    /// A touched person (not in [`UNTOUCHED_PERSON_SQL`]) keeps all its faces. Faces not
+    /// groupable by score or size, in drawn images or without embedding stay put. The others
+    /// leave, also those that now fail [`QUALITY_FACE_SQL`] and so stay ungrouped: that is how a
+    /// retuned limit reaches the existing groups.
     pub fn reset_automatic_face_grouping(&mut self) -> Result<(), CatalogError> {
         let tx = self
             .conn
@@ -790,23 +799,98 @@ impl Catalog {
             ),
             params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX],
         )?;
-        tx.execute(
+        tidy_untouched_persons(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Before redoing outdated embeddings: undoes the automatic assignments made from them in
+    /// persons the user has not touched, and drops those embeddings, so a run stopped midway
+    /// never groups an old one next to new ones. Their faces stay pending for
+    /// [`Catalog::assets_with_faces_needing_embeddings`]. Touched persons and the faces the user
+    /// decided on keep everything until their embedding is replaced. Returns whether some face
+    /// left its group, in which case persons may have been deleted and their ids reused.
+    pub fn reset_outdated_face_grouping(&mut self) -> Result<bool, CatalogError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             &format!(
-                "DELETE FROM person
-                 WHERE id IN ({UNTOUCHED_PERSON_SQL})
-                   AND id NOT IN (SELECT person_id FROM asset_face WHERE person_id IS NOT NULL)"
+                "UPDATE asset_face SET person_id = NULL, similarity = NULL, embedding = NULL
+                 WHERE {OUTDATED_FACE_SQL} AND user_assigned = 0
+                   AND (person_id IS NULL OR person_id IN ({UNTOUCHED_PERSON_SQL}))"
             ),
             [],
         )?;
-        let changed: Vec<i64> = tx
-            .prepare(UNTOUCHED_PERSON_SQL)?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        for person in changed {
-            recompute_person_centroid(&tx, person)?;
+        if changed > 0 {
+            tidy_untouched_persons(&tx)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(changed > 0)
+    }
+
+    /// Whether some stored embedding is older than the current version.
+    pub fn has_outdated_face_embeddings(&self) -> Result<bool, CatalogError> {
+        Ok(self.conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM asset_face WHERE {OUTDATED_FACE_SQL})"),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Stores a new embedding of `face_id` with what it was read from, leaving its person as it
+    /// is. `src_side` is the face's smaller side in the decode used; `human_margin` is `None`
+    /// when it was not checked. Returns whether the face now waits to be grouped.
+    pub fn store_face_embedding(
+        &mut self,
+        face_id: i64,
+        embedding: &[f32; 128],
+        src_side: f32,
+        human_margin: Option<f32>,
+    ) -> Result<bool, CatalogError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // 2 is the current version: see `OUTDATED_FACE_SQL`.
+        tx.execute(
+            "UPDATE asset_face
+             SET embedding = ?1, src_side = ?2, human_margin = ?3, embed_version = 2
+             WHERE id = ?4",
+            params![
+                encode_face_embedding(embedding).as_slice(),
+                src_side,
+                human_margin,
+                face_id
+            ],
+        )?;
+        let person: Option<i64> = tx
+            .query_row(
+                "SELECT person_id FROM asset_face WHERE id = ?1",
+                [face_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(person) = person {
+            recompute_person_centroid(&tx, person)?;
+        }
+        let waiting = tx.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM asset_face
+                                WHERE id = ?5 AND {UNGROUPED_FACE_SQL} AND {GROUPABLE_FACE_SQL}
+                                  AND {QUALITY_FACE_SQL})"
+            ),
+            params![
+                GROUP_MIN_SCORE,
+                GROUP_MIN_SIDE_PX,
+                FACE_MIN_SRC_SIDE_PX,
+                HUMAN_MIN_MARGIN,
+                face_id
+            ],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(waiting)
     }
 
     /// Faces with an embedding and no person that the user did not decide on: what
@@ -818,10 +902,16 @@ impl Catalog {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, asset_id, embedding
              FROM asset_face
-             WHERE {UNGROUPED_FACE_SQL} AND {GROUPABLE_FACE_SQL}
+             WHERE {UNGROUPED_FACE_SQL} AND {GROUPABLE_FACE_SQL} AND {QUALITY_FACE_SQL}
              ORDER BY score DESC, id ASC"
         ))?;
-        let rows = stmt.query_map(params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX], |r| {
+        let limits = params![
+            GROUP_MIN_SCORE,
+            GROUP_MIN_SIDE_PX,
+            FACE_MIN_SRC_SIDE_PX,
+            HUMAN_MIN_MARGIN
+        ];
+        let rows = stmt.query_map(limits, |r| {
             Ok((r.get(0)?, AssetId(r.get(1)?), r.get::<_, Vec<u8>>(2)?))
         })?;
         let mut faces = Vec::new();
@@ -840,28 +930,79 @@ impl Catalog {
         Ok(self.conn.query_row(
             &format!(
                 "SELECT EXISTS (SELECT 1 FROM asset_face
-                                WHERE {UNGROUPED_FACE_SQL} AND {GROUPABLE_FACE_SQL})"
+                                WHERE {UNGROUPED_FACE_SQL} AND {GROUPABLE_FACE_SQL}
+                                  AND {QUALITY_FACE_SQL})"
             ),
-            params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX],
+            params![
+                GROUP_MIN_SCORE,
+                GROUP_MIN_SIDE_PX,
+                FACE_MIN_SRC_SIDE_PX,
+                HUMAN_MIN_MARGIN
+            ],
             |r| r.get(0),
         )?)
     }
 
-    /// Returns all asset IDs that have detected faces missing face embeddings.
+    /// Assets with a face whose embedding is missing or outdated. First those where such a face
+    /// keeps its person, so those centroids are current before other faces are grouped.
     pub fn assets_with_faces_needing_embeddings(&self) -> Result<Vec<AssetId>, CatalogError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT asset_id
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT asset_id
              FROM asset_face
-             WHERE embedding IS NULL AND score >= ?1 AND min(x2 - x1, y2 - y1) >= ?2
-               AND asset_id NOT IN (SELECT al.asset_id FROM asset_label al JOIN label l ON l.id = al.label_id WHERE l.kind = 'category' AND l.name IN ('Manga', 'Ilustración') AND al.status <> 'rejected')
-             ORDER BY asset_id ASC",
-        )?;
-        // Same limits as `is_groupable_face`, which the worker applies to each face.
+             WHERE {}
+             GROUP BY asset_id
+             ORDER BY max(embedding IS NOT NULL AND person_id IS NOT NULL) DESC, asset_id ASC",
+            needs_embedding_sql()
+        ))?;
         let rows = stmt.query_map(params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX], |r| {
             Ok(AssetId(r.get(0)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+
+    /// The faces of `asset` that put it in [`Catalog::assets_with_faces_needing_embeddings`].
+    pub fn faces_needing_embeddings(
+        &self,
+        asset: AssetId,
+    ) -> Result<Vec<FaceDetail>, CatalogError> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT id FROM asset_face WHERE asset_id = ?3 AND ({})",
+            needs_embedding_sql()
+        ))?;
+        let ids: HashSet<i64> = stmt
+            .query_map(params![GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX, asset.0], |r| {
+                r.get(0)
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut faces = self.asset_face_details(asset)?;
+        faces.retain(|f| ids.contains(&f.id));
+        Ok(faces)
+    }
+}
+
+/// Deletes the untouched persons left without faces and refreshes the centroids of the others.
+fn tidy_untouched_persons(conn: &rusqlite::Connection) -> Result<(), CatalogError> {
+    conn.execute(
+        &format!(
+            "DELETE FROM person
+             WHERE id IN ({UNTOUCHED_PERSON_SQL})
+               AND id NOT IN (SELECT person_id FROM asset_face WHERE person_id IS NOT NULL)"
+        ),
+        [],
+    )?;
+    let left: Vec<i64> = conn
+        .prepare(UNTOUCHED_PERSON_SQL)?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for person in left {
+        recompute_person_centroid(conn, person)?;
+    }
+    Ok(())
+}
+
+/// The rows of `asset_face` to read from their photo. Binds as [`GROUPABLE_FACE_SQL`].
+fn needs_embedding_sql() -> String {
+    format!("({OUTDATED_FACE_SQL}) OR (embedding IS NULL AND {GROUPABLE_FACE_SQL})")
 }
 
 /// Two persons in the order `person_not_same` stores them.
@@ -872,6 +1013,15 @@ pub fn person_pair(x: PersonId, y: PersonId) -> (PersonId, PersonId) {
 /// The rows of `asset_face` with a stored embedding still to group.
 const UNGROUPED_FACE_SQL: &str =
     "person_id IS NULL AND user_assigned = 0 AND embedding IS NOT NULL";
+
+/// The rows of `asset_face` with an outdated embedding. Version 2, the current one, reads the
+/// face from a large decode and records `src_side` and `human_margin`.
+const OUTDATED_FACE_SQL: &str = "embedding IS NOT NULL AND embed_version < 2";
+
+/// What reading the face from its photo found, where known: a face large enough and apparently
+/// human. Bind [`FACE_MIN_SRC_SIDE_PX`] to `?3` and [`HUMAN_MIN_MARGIN`] to `?4`.
+const QUALITY_FACE_SQL: &str = "(src_side IS NULL OR src_side >= ?3)
+    AND (human_margin IS NULL OR human_margin >= ?4)";
 
 /// The rows of `asset_face` that grouping looks at: [`is_groupable_face`] outside drawn images.
 /// Bind [`GROUP_MIN_SCORE`] to `?1` and [`GROUP_MIN_SIDE_PX`] to `?2`.

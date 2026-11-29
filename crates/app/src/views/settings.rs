@@ -326,7 +326,7 @@ pub fn draw(
                                 ui.add_space(theme::SPACE_SM);
 
                                 let prev_grouping = settings.stage_face_grouping;
-                                let grouping_note = "Agrupa rostros similares con SFace local · al activar se calcula para rostros ya detectados";
+                                let grouping_note = "Agrupa rostros similares con modelos locales · tras actualizar, la primera pasada vuelve a leer una vez las fotos con rostros para agrupar mejor";
                                 if switch_row(
                                     ui,
                                     palette,

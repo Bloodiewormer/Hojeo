@@ -26,9 +26,9 @@ pub use ocr::{
     ocr_search_key,
 };
 pub use persons::{
-    FaceDetail, GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX, Person, PersonId, SFACE_SIMILARITY_THRESHOLD,
-    cosine_similarity_128, decode_face_embedding, encode_face_embedding, is_groupable_face,
-    person_pair,
+    FACE_MIN_SRC_SIDE_PX, FaceDetail, GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX, HUMAN_MIN_MARGIN, Person,
+    PersonId, SFACE_SIMILARITY_THRESHOLD, cosine_similarity_128, decode_face_embedding,
+    encode_face_embedding, is_groupable_face, person_pair,
 };
 pub use vision::{
     CAT_ANIMALS, CAT_ANIME, CAT_COMPUTERS_HARDWARE, CAT_MANHWA, CAT_NATURE_LANDSCAPES, CAT_PARTIES,
@@ -197,6 +197,9 @@ CREATE TABLE IF NOT EXISTS asset_face (
     user_assigned INTEGER NOT NULL DEFAULT 0 CHECK (user_assigned IN (0, 1)),
     similarity    REAL,
     embedding     BLOB CHECK (embedding IS NULL OR length(embedding) = 512),
+    src_side      REAL,
+    human_margin  REAL,
+    embed_version INTEGER NOT NULL DEFAULT 1,
     UNIQUE (asset_id, face_idx)
 );
 CREATE INDEX IF NOT EXISTS asset_face_asset ON asset_face(asset_id);
@@ -699,6 +702,15 @@ impl Catalog {
                 "ALTER TABLE asset_face ADD COLUMN embedding BLOB CHECK (embedding IS NULL OR length(embedding) = 512);",
             )?;
         }
+        for (col, def) in [
+            ("src_side", "REAL"),
+            ("human_margin", "REAL"),
+            ("embed_version", "INTEGER NOT NULL DEFAULT 1"),
+        ] {
+            if !existing_cols.contains(col) {
+                tx.execute_batch(&format!("ALTER TABLE asset_face ADD COLUMN {col} {def};"))?;
+            }
+        }
         tx.execute_batch("CREATE INDEX IF NOT EXISTS asset_face_person ON asset_face(person_id);")?;
         tx.commit()?;
         Ok(())
@@ -738,23 +750,21 @@ impl Catalog {
 
     fn asset_face_has_person_columns(&self) -> Result<bool, CatalogError> {
         let mut stmt = self.conn.prepare("PRAGMA table_info(asset_face)")?;
-        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        let mut landmarks = false;
-        let mut person_id = false;
-        let mut user_assigned = false;
-        let mut similarity = false;
-        let mut embedding = false;
-        for c in cols {
-            match c?.as_str() {
-                "landmarks" => landmarks = true,
-                "person_id" => person_id = true,
-                "user_assigned" => user_assigned = true,
-                "similarity" => similarity = true,
-                "embedding" => embedding = true,
-                _ => {}
-            }
-        }
-        Ok(landmarks && person_id && user_assigned && similarity && embedding)
+        let cols: std::collections::HashSet<String> = stmt
+            .query_map([], |r| r.get(1))?
+            .collect::<Result<_, _>>()?;
+        Ok([
+            "landmarks",
+            "person_id",
+            "user_assigned",
+            "similarity",
+            "embedding",
+            "src_side",
+            "human_margin",
+            "embed_version",
+        ]
+        .iter()
+        .all(|c| cols.contains(*c)))
     }
 
     /// Stores read-only image metadata (dimensions, normalized format, EXIF capture timestamp and
