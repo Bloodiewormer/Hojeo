@@ -306,6 +306,13 @@ impl PhotosortApp {
                 stage: StageKind::Rules,
                 elapsed_secs: 9.6,
             };
+        } else if app
+            .catalog
+            .as_ref()
+            .is_some_and(|c| c.ungrouped_face_embeddings().is_ok_and(|f| !f.is_empty()))
+        {
+            // A regroup cancelled or closed midway leaves faces without a person: finish it.
+            app.start_face_grouping(&cc.egui_ctx);
         }
         app
     }
@@ -1044,6 +1051,12 @@ impl PhotosortApp {
                                     " (sin poder leer: {})",
                                     count_phrase(unreadable_photos, "foto", "fotos")
                                 ));
+                            }
+                            if stopped {
+                                notice.push_str(
+                                    ". Los demás rostros siguen sin grupo: para terminar, usa \
+                                     «Agrupar ahora» o activa «Agrupar rostros» en Configuración",
+                                );
                             }
                             notice
                         });
