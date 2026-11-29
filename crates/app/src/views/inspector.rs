@@ -57,6 +57,7 @@ impl Default for InspectorState {
 #[derive(Default)]
 pub struct InspectorOutcome {
     pub open_viewer: bool,
+    pub play_video: bool,
     pub review_asset: Option<AssetId>,
     pub accept_action: Option<(AssetId, LabelId)>,
     pub reject_action: Option<(AssetId, LabelId)>,
@@ -103,6 +104,7 @@ pub fn draw(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                 // Header: filename + actions
+                let is_video = entry.media_type == catalog::MediaType::Video;
                 let review_lbl = if is_reviewed {
                     "Volver a revisar"
                 } else {
@@ -129,6 +131,9 @@ pub fn draw(
                         if ui.button("Visor").clicked() {
                             outcome.open_viewer = true;
                         }
+                        if is_video && ui.button("Reproducir").clicked() {
+                            outcome.play_video = true;
+                        }
                     });
                 } else {
                     ui.horizontal(|ui| {
@@ -145,6 +150,9 @@ pub fn draw(
                             "Sin revisar"
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if is_video && ui.button("Reproducir").clicked() {
+                                outcome.play_video = true;
+                            }
                             if ui.button("Visor").clicked() {
                                 outcome.open_viewer = true;
                             }

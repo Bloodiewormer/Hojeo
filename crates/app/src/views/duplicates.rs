@@ -99,6 +99,12 @@ pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Opens `path` with its default Windows app (for a video, the user's player); read-only.
+pub fn open_with_default_app(path: &Path) -> io::Result<()> {
+    Command::new("explorer.exe").arg(path).spawn()?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DuplicatesSection {
     #[default]
