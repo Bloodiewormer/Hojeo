@@ -28,6 +28,7 @@ pub use ocr::{
 pub use persons::{
     FaceDetail, GROUP_MIN_SCORE, GROUP_MIN_SIDE_PX, Person, PersonId, SFACE_SIMILARITY_THRESHOLD,
     cosine_similarity_128, decode_face_embedding, encode_face_embedding, is_groupable_face,
+    person_pair,
 };
 pub use vision::{
     CAT_ANIMALS, CAT_ANIME, CAT_COMPUTERS_HARDWARE, CAT_MANHWA, CAT_NATURE_LANDSCAPES,
@@ -174,6 +175,14 @@ CREATE TABLE IF NOT EXISTS person (
     centroid BLOB CHECK (centroid IS NULL OR length(centroid) = 512)
 );
 CREATE INDEX IF NOT EXISTS person_name ON person(name);
+-- Pairs the user said are different people.
+CREATE TABLE IF NOT EXISTS person_not_same (
+    a INTEGER NOT NULL REFERENCES person(id) ON DELETE CASCADE,
+    b INTEGER NOT NULL REFERENCES person(id) ON DELETE CASCADE,
+    PRIMARY KEY (a, b),
+    CHECK (a < b)
+);
+CREATE INDEX IF NOT EXISTS person_not_same_b ON person_not_same(b);
 CREATE TABLE IF NOT EXISTS asset_face (
     id            INTEGER PRIMARY KEY,
     asset_id      INTEGER NOT NULL REFERENCES asset(id),

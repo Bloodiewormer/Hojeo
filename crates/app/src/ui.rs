@@ -629,7 +629,8 @@ impl PhotosortApp {
             self.person_cards = views::persons::PersonCards::load(
                 cat,
                 &self.settings.library_roots,
-                &self.persons_view.postponed_persons,
+                &self.persons_view,
+                !self.settings.hide_person_questions,
             );
         }
     }
@@ -2433,6 +2434,7 @@ impl PhotosortApp {
                         &self.persons,
                         &self.person_cards,
                         &self.thumb_textures,
+                        self.settings.hide_person_questions,
                     );
                     let mut catalog_mutated = false;
                     if let Some((pid, name)) = &outcome.renamed {
@@ -2450,6 +2452,15 @@ impl PhotosortApp {
                             Err(e) => {
                                 self.banner_error =
                                     Some(format!("No se pudieron unir las personas: {e}"))
+                            }
+                        }
+                    }
+                    if let Some((a, b)) = outcome.not_same {
+                        match cat.mark_persons_not_same(a, b) {
+                            Ok(_) => catalog_mutated = true,
+                            Err(e) => {
+                                self.banner_error =
+                                    Some(format!("No se pudo guardar la respuesta: {e}"))
                             }
                         }
                     }
@@ -2502,6 +2513,14 @@ impl PhotosortApp {
                         .filter_map(|asset| thumbs.get(asset)),
                 );
 
+                if let Some(hide) = outcome.hide_questions {
+                    self.settings.hide_person_questions = hide;
+                    // The review engine does not read this preference: saving it is enough.
+                    if let Err(e) = settings::save(&self.data_dir, &self.settings) {
+                        self.banner_error = Some(e.to_string());
+                    }
+                }
+
                 if let Some(pid) = outcome.open_in_gallery {
                     self.push_back_point();
                     self.filter.clear_filters();
@@ -2510,7 +2529,7 @@ impl PhotosortApp {
                     self.reload_entries();
                 } else if catalog_mutated {
                     self.reload_catalog();
-                } else if outcome.postponed.is_some() {
+                } else if outcome.postponed.is_some() || outcome.hide_questions.is_some() {
                     self.reload_person_cards();
                 }
             }
@@ -2610,6 +2629,7 @@ impl PhotosortApp {
                                 point.filter.persons.clear();
                             }
                             self.persons_view.postponed_persons.clear();
+                            self.persons_view.postponed_pairs.clear();
                             self.status_notice = Some(
                                 "Se han borrado los datos de rostros, grupos y nombres".into(),
                             );

@@ -65,6 +65,9 @@ pub struct Settings {
     /// OCR + works matching stage. OFF until enabled (slowest).
     #[serde(default)]
     pub stage_ocr: bool,
+    /// Hides the questions about persons (naming and "same person?").
+    #[serde(default)]
+    pub hide_person_questions: bool,
 }
 
 impl Default for Settings {
@@ -82,6 +85,7 @@ impl Default for Settings {
             stage_vision: false,
             stage_face_grouping: false,
             stage_ocr: false,
+            hide_person_questions: false,
         }
     }
 }

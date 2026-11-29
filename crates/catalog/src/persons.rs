@@ -6,6 +6,7 @@
 
 use crate::{AssetId, Catalog, CatalogError};
 use rusqlite::{OptionalExtension, params, params_from_iter};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub const SFACE_SIMILARITY_THRESHOLD: f32 = 0.5;
@@ -19,6 +20,12 @@ pub const GROUP_MIN_SIDE_PX: f32 = 40.0;
 pub fn is_groupable_face(score: f32, bbox: [f32; 4]) -> bool {
     score >= GROUP_MIN_SCORE && (bbox[2] - bbox[0]).min(bbox[3] - bbox[1]) >= GROUP_MIN_SIDE_PX
 }
+
+/// Least similar two persons can be for the user to be asked whether they are the same one.
+const SAME_PERSON_MIN_SIMILARITY: f32 = 0.35;
+/// Largest persons tried as one side of that question, so its cost stays linear in persons.
+const SAME_PERSON_ANCHORS: usize = 20;
+
 /// Maximum number of highest-score face embeddings averaged to build a person's centroid.
 const MAX_CENTROID_FACES: usize = 64;
 
@@ -337,6 +344,14 @@ impl Catalog {
             "UPDATE asset_face SET person_id = ?1, user_assigned = 1 WHERE person_id = ?2",
             params![target.0, source.0],
         )?;
+        // Who was not `source` is not `target` either. Deleting `source` drops its own rows.
+        tx.execute(
+            "INSERT OR IGNORE INTO person_not_same (a, b)
+             SELECT min(?1, other), max(?1, other)
+             FROM (SELECT iif(a = ?2, b, a) AS other FROM person_not_same WHERE ?2 IN (a, b))
+             WHERE other <> ?1",
+            params![target.0, source.0],
+        )?;
         tx.execute("DELETE FROM person WHERE id = ?1", [source.0])?;
         recompute_person_centroid(&tx, target.0)?;
         tx.commit()?;
@@ -408,6 +423,85 @@ impl Catalog {
             min_photos,
             "photo_count DESC, p.id ASC",
         )
+    }
+
+    /// A pair of visible persons under `roots` to ask the user whether they are the same one: for
+    /// the largest person that has one, the most similar other below the grouping threshold.
+    /// Leaves out pairs answered "no", `postponed` pairs (ordered as [`person_pair`]) and two
+    /// different names, which the user already told apart. The first of the pair is the one to
+    /// keep.
+    pub fn same_person_candidate_in_roots(
+        &self,
+        roots: &[PathBuf],
+        postponed: &HashSet<(PersonId, PersonId)>,
+    ) -> Result<Option<(Person, Person)>, CatalogError> {
+        let mut persons = self.persons_in_roots(
+            roots,
+            "p.ignored = 0 AND p.hidden = 0",
+            1,
+            "photo_count DESC, p.id ASC",
+        )?;
+        let mut centroids = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, centroid FROM person WHERE centroid IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(centroid) = decode_face_embedding(&row.get::<_, Vec<u8>>(1)?) {
+                centroids.insert(PersonId(row.get(0)?), centroid);
+            }
+        }
+        let mut stmt = self.conn.prepare("SELECT a, b FROM person_not_same")?;
+        let denied: HashSet<(PersonId, PersonId)> = stmt
+            .query_map([], |r| Ok((PersonId(r.get(0)?), PersonId(r.get(1)?))))?
+            .collect::<Result<_, _>>()?;
+
+        let mut found = None;
+        for (i, anchor) in persons.iter().take(SAME_PERSON_ANCHORS).enumerate() {
+            let Some(centre) = centroids.get(&anchor.id) else {
+                continue;
+            };
+            let mut best: Option<(usize, f32)> = None;
+            for (j, other) in persons.iter().enumerate() {
+                let Some(centroid) = centroids.get(&other.id) else {
+                    continue;
+                };
+                let sim = cosine_similarity_128(centre, centroid);
+                let pair = person_pair(anchor.id, other.id);
+                if i != j
+                    && (SAME_PERSON_MIN_SIMILARITY..SFACE_SIMILARITY_THRESHOLD).contains(&sim)
+                    && best.is_none_or(|(_, s)| sim > s)
+                    && !denied.contains(&pair)
+                    && !postponed.contains(&pair)
+                    && (anchor.name.is_none() || other.name.is_none() || anchor.name == other.name)
+                {
+                    best = Some((j, sim));
+                }
+            }
+            if let Some((j, _)) = best {
+                found = Some((i, j));
+                break;
+            }
+        }
+        Ok(found.map(|(i, j)| {
+            let other = persons[j].clone();
+            let anchor = persons.swap_remove(i);
+            if anchor.name.is_none() && other.name.is_some() {
+                (other, anchor)
+            } else {
+                (anchor, other)
+            }
+        }))
+    }
+
+    /// Remembers that the user said `x` and `y` are different people.
+    pub fn mark_persons_not_same(&mut self, x: PersonId, y: PersonId) -> Result<(), CatalogError> {
+        let (a, b) = person_pair(x, y);
+        self.conn.execute(
+            "INSERT OR IGNORE INTO person_not_same (a, b) VALUES (?1, ?2)",
+            params![a.0, b.0],
+        )?;
+        Ok(())
     }
 
     /// Returns face details for all faces in `asset`, with person name and user_assigned status.
@@ -645,6 +739,11 @@ impl Catalog {
         let rows = stmt.query_map([], |r| Ok(AssetId(r.get(0)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
+
+/// Two persons in the order `person_not_same` stores them.
+pub fn person_pair(x: PersonId, y: PersonId) -> (PersonId, PersonId) {
+    (x.min(y), x.max(y))
 }
 
 /// Numbered placeholders for `roots`, so one query can repeat them and bind each root once.
