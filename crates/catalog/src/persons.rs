@@ -23,9 +23,10 @@ pub fn is_groupable_face(score: f32, bbox: [f32; 4]) -> bool {
 }
 
 /// Least similar two persons can be for the user to be asked whether they are the same one.
-const SAME_PERSON_MIN_SIMILARITY: f32 = 0.35;
+/// UNCALIBRATED.
+const SAME_PERSON_MIN_SIMILARITY: f32 = 0.45;
 /// Largest persons tried as one side of that question, so its cost stays linear in persons.
-const SAME_PERSON_ANCHORS: usize = 20;
+const SAME_PERSON_ANCHORS: usize = 200;
 
 /// Maximum number of highest-score face embeddings averaged to build a person's centroid.
 const MAX_CENTROID_FACES: usize = 64;
@@ -104,11 +105,14 @@ fn l2_normalize_128(v: &mut [f32; 128]) {
 }
 
 pub fn cosine_similarity_128(a: &[f32; 128], b: &[f32; 128]) -> f32 {
-    let mut dot = 0.0f32;
-    for i in 0..128 {
-        dot += a[i] * b[i];
+    // Eight independent sums, so the compiler can vectorize: a single running sum cannot be.
+    let mut lanes = [0.0f32; 8];
+    for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        for i in 0..8 {
+            lanes[i] += x[i] * y[i];
+        }
     }
-    dot.clamp(-1.0, 1.0)
+    lanes.iter().sum::<f32>().clamp(-1.0, 1.0)
 }
 
 /// Whether `embedding` looks like the faces of `person_id` and not only like their average: of
@@ -475,18 +479,17 @@ impl Catalog {
     }
 
     /// A pair of `persons` (largest first, as [`Catalog::list_persons_in_roots`] returns them) to
-    /// ask the user whether they are the same one: for the largest visible person that has one,
-    /// the most similar other visible one. Centroids above the grouping threshold count too: a
-    /// person's centroid can drift towards one created earlier, and nothing merges two persons.
-    /// Leaves out pairs answered "no", `postponed` pairs (ordered as [`person_pair`]) and two
-    /// different names, which the user already told apart. The first of the pair is the one to
-    /// keep.
+    /// ask the user whether they are the same one: the visible pair with the most similar
+    /// centroids among those with a side in the [`SAME_PERSON_ANCHORS`] largest. Centroids above
+    /// the grouping threshold count too: a person's centroid can drift towards one created
+    /// earlier, and nothing merges two persons. Leaves out pairs answered "no", `postponed` pairs
+    /// (ordered as [`person_pair`]) and two different names, which the user already told apart.
+    /// The first of the pair is the one to keep.
     pub fn same_person_candidate(
         &self,
         persons: &[Person],
         postponed: &HashSet<(PersonId, PersonId)>,
     ) -> Result<Option<(Person, Person)>, CatalogError> {
-        let persons: Vec<&Person> = persons.iter().filter(|p| !p.hidden && !p.ignored).collect();
         let mut centroids = HashMap::new();
         let mut stmt = self
             .conn
@@ -501,36 +504,31 @@ impl Catalog {
         let denied: HashSet<(PersonId, PersonId)> = stmt
             .query_map([], |r| Ok((PersonId(r.get(0)?), PersonId(r.get(1)?))))?
             .collect::<Result<_, _>>()?;
+        let persons: Vec<(&Person, [f32; 128])> = persons
+            .iter()
+            .filter(|p| !p.hidden && !p.ignored)
+            .filter_map(|p| Some((p, *centroids.get(&p.id)?)))
+            .collect();
 
-        let mut found = None;
-        for (i, anchor) in persons.iter().take(SAME_PERSON_ANCHORS).enumerate() {
-            let Some(centre) = centroids.get(&anchor.id) else {
-                continue;
-            };
-            let mut best: Option<(usize, f32)> = None;
-            for (j, other) in persons.iter().enumerate() {
-                let Some(centroid) = centroids.get(&other.id) else {
-                    continue;
-                };
+        let mut best: Option<(&Person, &Person, f32)> = None;
+        for (i, (anchor, centre)) in persons.iter().take(SAME_PERSON_ANCHORS).enumerate() {
+            for (other, centroid) in &persons[i + 1..] {
                 let sim = cosine_similarity_128(centre, centroid);
+                // The cheap tests first: almost no pair gets to the lookups.
+                if sim < SAME_PERSON_MIN_SIMILARITY || best.is_some_and(|(_, _, s)| sim <= s) {
+                    continue;
+                }
                 let pair = person_pair(anchor.id, other.id);
-                if i != j
-                    && sim >= SAME_PERSON_MIN_SIMILARITY
-                    && best.is_none_or(|(_, s)| sim > s)
-                    && !denied.contains(&pair)
+                if !denied.contains(&pair)
                     && !postponed.contains(&pair)
                     && (anchor.name.is_none() || other.name.is_none() || anchor.name == other.name)
                 {
-                    best = Some((j, sim));
+                    best = Some((anchor, other, sim));
                 }
             }
-            if let Some((j, _)) = best {
-                found = Some((i, j));
-                break;
-            }
         }
-        Ok(found.map(|(i, j)| {
-            let (anchor, other) = (persons[i].clone(), persons[j].clone());
+        Ok(best.map(|(anchor, other, _)| {
+            let (anchor, other) = (anchor.clone(), other.clone());
             if anchor.name.is_none() && other.name.is_some() {
                 (other, anchor)
             } else {

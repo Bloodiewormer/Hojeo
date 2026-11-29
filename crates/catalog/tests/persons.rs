@@ -854,9 +854,23 @@ fn candidate(s: &Setup, postponed: &HashSet<(PersonId, PersonId)>) -> Option<[Pe
 }
 
 #[test]
+fn same_person_candidate_picks_the_most_similar_pair_of_all() {
+    // The first (largest) person has a vague match; two later ones are far more alike.
+    let mut twin = unit_vector_128(2);
+    (twin[2], twin[3]) = (0.9, 0.19f32.sqrt());
+    let (s, p) = one_person_per_vector(&[
+        unit_vector_128(0),
+        at_similarity(0.5, 1),
+        unit_vector_128(2),
+        twin,
+    ]);
+    assert_eq!(candidate(&s, &HashSet::new()), Some([p[2], p[3]]));
+}
+
+#[test]
 fn same_person_candidate_stays_in_the_similarity_window() {
     // Too different: not asked about.
-    let (s, _) = one_person_per_vector(&[unit_vector_128(0), at_similarity(0.30, 1)]);
+    let (s, _) = one_person_per_vector(&[unit_vector_128(0), at_similarity(0.44, 1)]);
     assert_eq!(candidate(&s, &HashSet::new()), None);
 
     // Above the grouping threshold still asks: centroids drift apart from earlier persons.
@@ -870,8 +884,8 @@ fn same_person_candidate_stays_in_the_similarity_window() {
     // The most similar inside the window wins.
     let (mut s, p) = one_person_per_vector(&[
         unit_vector_128(0),
-        at_similarity(0.40, 1),
-        at_similarity(0.45, 2),
+        at_similarity(0.50, 1),
+        at_similarity(0.55, 2),
         at_similarity(0.30, 3),
     ]);
     assert_eq!(candidate(&s, &HashSet::new()), Some([p[0], p[2]]));
@@ -890,8 +904,8 @@ fn same_person_candidate_stays_in_the_similarity_window() {
 fn same_person_candidate_skips_pairs_answered_no_or_postponed() {
     let (mut s, p) = one_person_per_vector(&[
         unit_vector_128(0),
-        at_similarity(0.45, 1),
-        at_similarity(0.40, 2),
+        at_similarity(0.55, 1),
+        at_similarity(0.50, 2),
     ]);
     assert_eq!(candidate(&s, &HashSet::new()), Some([p[0], p[1]]));
     let postponed = HashSet::from([person_pair(p[1], p[0])]);
@@ -909,7 +923,7 @@ fn same_person_candidate_skips_pairs_answered_no_or_postponed() {
 fn merging_persons_keeps_not_same_answers_on_the_merged_person() {
     // The third is similar enough to the first, and to the first two merged.
     let mut third = unit_vector_128(2);
-    (third[0], third[1], third[2]) = (0.4, 0.2, 0.8f32.sqrt());
+    (third[0], third[1], third[2]) = (0.55, 0.2, 0.6575f32.sqrt());
     let vectors = [unit_vector_128(0), unit_vector_128(1), third];
 
     let (mut s, p) = one_person_per_vector(&vectors);
@@ -1204,4 +1218,53 @@ fn regrouping_only_clears_faces_that_grouping_will_take_again() {
     let person_now = |asset, i: usize| s.cat.asset_face_details(asset).unwrap()[i].person_id;
     assert_eq!(person_now(s.asset("b.jpg"), 0), Some(drawn));
     assert_eq!(person_now(c, 1), Some(unclear));
+}
+
+#[test]
+fn same_person_candidate_stays_fast_with_thousands_of_persons() {
+    let s = setup(&[("a.jpg", b"1")]);
+    // Pseudo-random unit vectors: no two reach the minimum, so every pair is compared.
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % 2001) as f32 / 1000.0 - 1.0
+    };
+    let mut db = rusqlite::Connection::open(s._db.as_path()).unwrap();
+    let tx = db.transaction().unwrap();
+    let mut persons = Vec::new();
+    for id in 1..=8000 {
+        let mut v: [f32; 128] = std::array::from_fn(|_| random());
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v = v.map(|x| x / norm);
+        tx.execute(
+            "INSERT INTO person (id, centroid) VALUES (?1, ?2)",
+            rusqlite::params![id, catalog::encode_face_embedding(&v).as_slice()],
+        )
+        .unwrap();
+        persons.push(catalog::Person {
+            id: PersonId(id),
+            name: None,
+            hidden: false,
+            ignored: false,
+            photo_count: 1,
+            cover_face_id: None,
+            cover_asset_id: None,
+        });
+    }
+    tx.commit().unwrap();
+
+    let started = std::time::Instant::now();
+    let found = s
+        .cat
+        .same_person_candidate(&persons, &HashSet::new())
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    println!("same_person_candidate over 8000 persons: {elapsed:?}");
+    assert!(found.is_none());
+    if !cfg!(debug_assertions) {
+        assert!(elapsed.as_millis() < 100, "{elapsed:?}");
+    }
 }
