@@ -1932,16 +1932,13 @@ impl PhotosortApp {
                     &mut self.inspector,
                     &self.works,
                     self.preview_loaded.as_ref(),
+                    primary_entry
+                        .as_ref()
+                        .and_then(|e| self.thumb_textures.get(&e.sha256)),
                 );
-
                 let work_banner = self.work_order_view.as_ref().map(|(_, name)| name.as_str());
 
                 let mut naming_outcome = None;
-                if let Some((_, faces)) = &self.person_cards.naming {
-                    let thumbs = &self.person_cards.thumbs;
-                    self.request_face_thumbs(faces.iter().filter_map(|f| thumbs.get(&f.asset_id)));
-                }
-
                 let top_banner = if let (Some(cat), Some((candidate, faces))) =
                     (&self.catalog, &self.person_cards.naming)
                 {
@@ -1986,6 +1983,19 @@ impl PhotosortApp {
                             && self.export_wizard.is_none(),
                     },
                 );
+                // After the gallery: its `set_visible` drops requests for photos off its screen.
+                if let Some((_, faces)) = &self.person_cards.naming {
+                    let thumbs = &self.person_cards.thumbs;
+                    self.request_face_thumbs(faces.iter().filter_map(|f| thumbs.get(&f.asset_id)));
+                }
+                if insp_out.wants_thumb
+                    && let Some(e) = &primary_entry
+                {
+                    self.request_face_thumbs([&ThumbRequest {
+                        source: e.path.clone(),
+                        sha256: e.sha256.clone(),
+                    }]);
+                }
                 if gal_out.reload {
                     self.reload_folders();
                 }
