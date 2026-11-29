@@ -276,7 +276,9 @@ fn draw_same_person_card(
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             for face in faces {
-                                if draw_face_chip(ui, palette, face, thumb_textures, thumbs, 44.0) {
+                                let thumb = thumbs.get(&face.asset_id);
+                                let texture = thumb.and_then(|t| thumb_textures.get(&t.sha256));
+                                if draw_face_chip(ui, palette, face, texture, 44.0) {
                                     outcome.wanted_thumbs.push(face.asset_id);
                                 }
                             }
