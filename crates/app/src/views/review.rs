@@ -309,16 +309,6 @@ pub fn draw(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (idx, row) in group.items.iter().enumerate() {
-                        visible_hashes.insert(row.sha256.clone());
-                        if !thumb_textures.contains_key(&row.sha256)
-                            && !thumb_failed.contains(&row.sha256)
-                        {
-                            to_request.push(ThumbRequest {
-                                source: row.path.clone(),
-                                sha256: row.sha256.clone(),
-                            });
-                        }
-
                         let is_current = idx == cursor;
                         let bg = if is_current {
                             palette.accent_bg.color32()
@@ -345,6 +335,19 @@ pub fn draw(
                                         ui.allocate_exact_size(REVIEW_THUMB_SIZE, Sense::CLICK);
                                     if thumb_resp.clicked() {
                                         row_clicked = Some(idx);
+                                    }
+                                    // Only on-screen rows ask for a thumbnail: asking for a whole
+                                    // large group outgrows the texture cache and makes them flicker.
+                                    if ui.is_rect_visible(thumb_rect) {
+                                        visible_hashes.insert(row.sha256.clone());
+                                        if !thumb_textures.contains_key(&row.sha256)
+                                            && !thumb_failed.contains(&row.sha256)
+                                        {
+                                            to_request.push(ThumbRequest {
+                                                source: row.path.clone(),
+                                                sha256: row.sha256.clone(),
+                                            });
+                                        }
                                     }
                                     draw_thumb_box(
                                         ui,
