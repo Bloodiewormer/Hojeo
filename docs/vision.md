@@ -11,14 +11,16 @@
 
 ## Reglas integradas y puntuación
 
-Al crear un catálogo nuevo se generan una sola vez 16 reglas iniciales, controladas individualmente por `builtin_key` (los catálogos anteriores reciben las reglas nuevas una sola vez sin recrear ni sobrescribir las editadas o eliminadas, y reutilizan cualquier etiqueta existente con el mismo nombre sin sustituir su regla):
+Al crear un catálogo nuevo se generan una sola vez 20 reglas iniciales, controladas individualmente por `builtin_key` (los catálogos anteriores reciben las reglas nuevas una sola vez sin recrear ni sobrescribir las editadas o eliminadas, y reutilizan cualquier etiqueta existente con el mismo nombre sin sustituir su regla):
 
 - **Tipo de imagen (exclusivo, categoría):** `Manga`, `Ilustración`, `Foto`, `Capturas de pantalla` (nombre exacto compartido con reglas locales y OCR), `Meme` y `Documento`.
-- **Categorías independientes de contenido:** `Anime`, `Manhwa`, `Webtoon`, `Animales`, `Computadoras y hardware`, `Tecnología y electrónica`, `Naturaleza y paisajes` y `Videojuegos`. Se combinan libremente con el tipo de imagen (por ejemplo, una imagen puede ser `Capturas de pantalla` y `Videojuegos`).
+- **Categorías independientes de contenido:** `Anime`, `Manhwa`, `Webtoon`, `Animales`, `Computadoras y hardware`, `Tecnología y electrónica`, `Naturaleza y paisajes`, `Videojuegos`, `Fiestas y celebraciones` y `Viajes y paseos`. Se combinan libremente con el tipo de imagen (por ejemplo, una imagen puede ser `Capturas de pantalla` y `Videojuegos`).
 - **Tipo de página visual (independiente, categoría):** `Portada de manga`, restringida para sugerirse únicamente cuando el tipo ganador es `Manga` o `Ilustración`.
-- **Etiqueta independiente:** `persona` (con descripciones negativas para evitar personajes dibujados).
+- **Etiquetas independientes:** `persona` (con descripciones negativas para evitar personajes dibujados), `retrato` y `grupo de personas`.
 
 Las descripciones iniciales están en inglés; el usuario puede editarlas o escribir nuevas en español o inglés. Los umbrales y descripciones de tipo y de las categorías de contenido están calibrados con 335 y luego 1000 imágenes reales; `Manhwa` y `Webtoon` vienen desactivadas porque no hubo casos suficientes para medirlas (ver [vision-evaluacion.md](vision-evaluacion.md#calibración-con-imágenes-reales)). `persona`, `retrato` y `grupo de personas` siguen con su umbral inicial.
+
+`Fiestas y celebraciones` (cumpleaños, Navidad, fiestas, decoración y pasteles) y `Viajes y paseos` (gente en lugares turísticos, monumentos, playas y calles de otras ciudades) usan el umbral **sin calibrar** `0,10`: su precisión no se ha medido. Ajústalo con **Probar** en la pestaña **Etiquetas**. Un catálogo existente recibe ambas reglas al abrirlo, pero las imágenes ya analizadas no reciben sus sugerencias hasta pulsar **Aplicar a las imágenes analizadas** (usa los embeddings guardados, sin volver a leer las imágenes). Las que se analicen después ya las incluyen.
 
 ### Similitud coseno, no probabilidades
 

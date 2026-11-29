@@ -158,6 +158,8 @@ pub const CAT_COMPUTERS_HARDWARE: &str = "Computadoras y hardware";
 pub const CAT_TECH_ELECTRONICS: &str = "Tecnología y electrónica";
 pub const CAT_NATURE_LANDSCAPES: &str = "Naturaleza y paisajes";
 pub const CAT_VIDEOGAMES: &str = "Videojuegos";
+pub const CAT_PARTIES: &str = "Fiestas y celebraciones";
+pub const CAT_TRAVEL: &str = "Viajes y paseos";
 pub const MANGA_COVER_CATEGORY: &str = "Portada de manga";
 
 const BUILTIN_KEY_MANGA: &str = "type_manga";
@@ -179,6 +181,8 @@ const BUILTIN_KEY_TECH_ELECTRONICS: &str = "cat_tech_electronics";
 const BUILTIN_KEY_NATURE_LANDSCAPES: &str = "cat_nature_landscapes";
 const BUILTIN_KEY_VIDEOGAMES: &str = "cat_videogames";
 const BUILTIN_KEY_MANGA_COVER: &str = "page_manga_cover";
+const BUILTIN_KEY_PARTIES: &str = "cat_parties";
+const BUILTIN_KEY_TRAVEL: &str = "cat_travel";
 
 /// Keys seeded in the initial schema version under the legacy `vision_builtins_seeded = '1'` flag.
 const LEGACY_V1_BUILTIN_KEYS: &[&str] = &[
@@ -943,6 +947,39 @@ const BUILTIN_RULES: &[BuiltinSpec] = &[
         negatives: &[
             "a solo portrait of only one person",
             "an empty landscape without people",
+        ],
+    },
+    BuiltinSpec {
+        key: BUILTIN_KEY_PARTIES,
+        kind: LabelKind::Category,
+        name: CAT_PARTIES,
+        mode: RuleMode::Independent,
+        threshold: DEFAULT_CATEGORY_THRESHOLD,
+        positives: &[
+            "a photo of a birthday party with a cake and candles",
+            "a photo of people celebrating at a party with balloons and festive decorations",
+            "a photo of a family gathering at Christmas with a decorated tree and lights",
+        ],
+        negatives: &[
+            "a smartphone chat screenshot or printed text document",
+            "an indoor computer desk or comic page with speech bubbles",
+        ],
+    },
+    BuiltinSpec {
+        key: BUILTIN_KEY_TRAVEL,
+        kind: LabelKind::Category,
+        name: CAT_TRAVEL,
+        mode: RuleMode::Independent,
+        threshold: DEFAULT_CATEGORY_THRESHOLD,
+        // About people and places visited, so it does not just repeat the nature rule.
+        positives: &[
+            "a vacation photo of people posing in front of a famous landmark or monument",
+            "a travel photo of tourists sightseeing in the streets and plazas of another city",
+            "a photo of people on a trip or outing at a beach or tourist attraction",
+        ],
+        negatives: &[
+            "a smartphone chat screenshot or printed text document",
+            "an indoor computer desk or comic page with speech bubbles",
         ],
     },
 ];

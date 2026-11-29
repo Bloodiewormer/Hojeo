@@ -3,10 +3,10 @@
 
 use catalog::{
     AssetId, CAT_ANIMALS, CAT_ANIME, CAT_COMPUTERS_HARDWARE, CAT_MANHWA, CAT_NATURE_LANDSCAPES,
-    CAT_TECH_ELECTRONICS, CAT_VIDEOGAMES, CAT_WEBTOON, Catalog, DetectedFace, EMBEDDING_DIM,
-    LabelKind, MANGA_COVER_CATEGORY, RuleMode, SCREENSHOT_CATEGORY, SIGLIP2_MODEL_ID, Source,
-    Status, TAG_GROUP, TAG_PERSON, TAG_PORTRAIT, TYPE_DOCUMENT, TYPE_ILLUSTRATION, TYPE_MANGA,
-    TYPE_MEME, TYPE_PHOTO, VISION_STAGE, VISION_VERSION,
+    CAT_PARTIES, CAT_TECH_ELECTRONICS, CAT_TRAVEL, CAT_VIDEOGAMES, CAT_WEBTOON, Catalog,
+    DetectedFace, EMBEDDING_DIM, LabelKind, MANGA_COVER_CATEGORY, RuleMode, SCREENSHOT_CATEGORY,
+    SIGLIP2_MODEL_ID, Source, Status, TAG_GROUP, TAG_PERSON, TAG_PORTRAIT, TYPE_DOCUMENT,
+    TYPE_ILLUSTRATION, TYPE_MANGA, TYPE_MEME, TYPE_PHOTO, VISION_STAGE, VISION_VERSION,
 };
 use fsguard::{DestPath, LibraryRoot, ensure_writable};
 use std::fs;
@@ -112,7 +112,7 @@ fn seed_orthogonal_rule_embeddings(cat: &mut Catalog) {
 fn builtin_rules_created_once_and_never_recreated_after_edit_or_delete() {
     let s = setup(&[("a.jpg", b"aaa")]);
     let rules = s.cat.list_vision_rules().unwrap();
-    assert_eq!(rules.len(), 18);
+    assert_eq!(rules.len(), 20);
 
     let names: Vec<&str> = rules.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(
@@ -136,6 +136,8 @@ fn builtin_rules_created_once_and_never_recreated_after_edit_or_delete() {
             MANGA_COVER_CATEGORY,
             TAG_PORTRAIT,
             TAG_GROUP,
+            CAT_PARTIES,
+            CAT_TRAVEL,
         ]
     );
 
@@ -154,7 +156,7 @@ fn builtin_rules_created_once_and_never_recreated_after_edit_or_delete() {
     // Reopen database: Meme and Videojuegos must NOT be recreated, Manga edit must NOT be overwritten
     let reopened = Catalog::open(&s.db).unwrap();
     let after = reopened.list_vision_rules().unwrap();
-    assert_eq!(after.len(), 16);
+    assert_eq!(after.len(), 18);
     assert!(!after.iter().any(|r| r.name == TYPE_MEME));
     assert!(!after.iter().any(|r| r.name == CAT_VIDEOGAMES));
     let manga_after = after.iter().find(|r| r.name == TYPE_MANGA).unwrap();
@@ -682,6 +684,52 @@ fn upgrading_legacy_catalog_adds_new_builtins_once_preserving_edits_deletions_an
     let after = reopened.list_vision_rules().unwrap();
     assert!(!after.iter().any(|r| r.name == CAT_ANIMALS));
     assert!(!after.iter().any(|r| r.name == TYPE_MEME));
+}
+
+#[test]
+fn an_existing_catalog_gains_the_party_and_travel_rules_without_touching_user_changes() {
+    let s = setup(&[("a.jpg", b"aaa")]);
+    // As the previous version left it: no trace of the two new rules, one built-in edited and
+    // one deleted by the user.
+    rusqlite::Connection::open(s.db.as_path())
+        .unwrap()
+        .execute_batch(
+            "DELETE FROM vision_rule WHERE builtin_key IN ('cat_parties', 'cat_travel');
+             DELETE FROM vision_managed_label WHERE label_id IN
+                 (SELECT id FROM label WHERE name IN ('Fiestas y celebraciones', 'Viajes y paseos'));
+             DELETE FROM label WHERE name IN ('Fiestas y celebraciones', 'Viajes y paseos');
+             DELETE FROM catalog_meta WHERE key IN
+                 ('vision_builtin_seeded:cat_parties', 'vision_builtin_seeded:cat_travel');
+             UPDATE vision_rule SET threshold = 0.3, positives = 'my own prompt', enabled = 0
+                 WHERE builtin_key = 'cat_animals';
+             DELETE FROM vision_rule WHERE builtin_key = 'cat_videogames';",
+        )
+        .unwrap();
+
+    let cat = Catalog::open(&s.db).unwrap();
+    let rules = cat.list_vision_rules().unwrap();
+    for name in [CAT_PARTIES, CAT_TRAVEL] {
+        let rule = rules.iter().find(|r| r.name == name).unwrap();
+        assert!(rule.enabled);
+        assert_eq!(rule.mode, RuleMode::Independent);
+        assert_eq!(rule.kind, LabelKind::Category);
+        assert!((rule.threshold - 0.10).abs() < 1e-6);
+        assert_eq!(rule.positives.len(), 3);
+        assert_eq!(rule.negatives.len(), 2);
+    }
+    let animals = rules.iter().find(|r| r.name == CAT_ANIMALS).unwrap();
+    assert!(!animals.enabled);
+    assert!((animals.threshold - 0.3).abs() < 1e-6);
+    assert_eq!(animals.positives, vec!["my own prompt"]);
+    assert!(!rules.iter().any(|r| r.name == CAT_VIDEOGAMES));
+
+    // Once added, deleting one of them sticks.
+    let travel = rules.iter().find(|r| r.name == CAT_TRAVEL).unwrap();
+    assert!(cat.delete_vision_rule(travel.id).unwrap());
+    drop(cat);
+    let after = Catalog::open(&s.db).unwrap().list_vision_rules().unwrap();
+    assert!(!after.iter().any(|r| r.name == CAT_TRAVEL));
+    assert!(after.iter().any(|r| r.name == CAT_PARTIES));
 }
 
 #[test]
