@@ -960,9 +960,10 @@ const BUILTIN_RULES: &[BuiltinSpec] = &[
             "a photo of people celebrating at a party with balloons and festive decorations",
             "a photo of a family gathering at Christmas with a decorated tree and lights",
         ],
+        // The library is full of drawn festivals and beach episodes; only photos count.
         negatives: &[
             "a smartphone chat screenshot or printed text document",
-            "an indoor computer desk or comic page with speech bubbles",
+            "an anime drawing, cartoon, or manga illustration",
         ],
     },
     BuiltinSpec {
@@ -979,7 +980,7 @@ const BUILTIN_RULES: &[BuiltinSpec] = &[
         ],
         negatives: &[
             "a smartphone chat screenshot or printed text document",
-            "an indoor computer desk or comic page with speech bubbles",
+            "an anime drawing, cartoon, or manga illustration",
         ],
     },
 ];

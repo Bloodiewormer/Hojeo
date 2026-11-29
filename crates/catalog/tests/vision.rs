@@ -713,7 +713,7 @@ fn an_existing_catalog_gains_the_party_and_travel_rules_without_touching_user_ch
         assert!(rule.enabled);
         assert_eq!(rule.mode, RuleMode::Independent);
         assert_eq!(rule.kind, LabelKind::Category);
-        assert!((rule.threshold - 0.10).abs() < 1e-6);
+        assert!((rule.threshold - catalog::DEFAULT_CATEGORY_THRESHOLD).abs() < 1e-6);
         assert_eq!(rule.positives.len(), 3);
         assert_eq!(rule.negatives.len(), 2);
     }
