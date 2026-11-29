@@ -45,7 +45,13 @@ pub struct PersonCards {
 
 impl PersonCards {
     /// `ask` is false when the user hid the questions: then none is looked for.
-    pub fn load(cat: &Catalog, roots: &[PathBuf], state: &PersonsViewState, ask: bool) -> Self {
+    pub fn load(
+        cat: &Catalog,
+        roots: &[PathBuf],
+        persons: &[Person],
+        state: &PersonsViewState,
+        ask: bool,
+    ) -> Self {
         let mut cards = Self::default();
         // One query for every cover: a query per person took ~24 ms with 500 persons.
         for (face, path, sha256) in cat.person_covers_in_roots(roots).unwrap_or_default() {
@@ -73,7 +79,7 @@ impl PersonCards {
             .find(|p| !state.postponed_persons.contains(&p.id))
             .map(sample);
         cards.same = cat
-            .same_person_candidate_in_roots(roots, &state.postponed_pairs)
+            .same_person_candidate(persons, &state.postponed_pairs)
             .unwrap_or_default()
             .map(|(keep, other)| [sample(keep), sample(other)]);
         let card_faces = cards
@@ -300,6 +306,7 @@ fn draw_same_person_card(
                     state
                         .postponed_pairs
                         .insert(catalog::person_pair(keep.id, other.id));
+                    // Only tells the caller to reload the cards; the pair is already postponed.
                     outcome.postponed = Some(other.id);
                 }
             });

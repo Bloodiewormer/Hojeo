@@ -842,20 +842,27 @@ fn at_similarity(sim: f32, axis: usize) -> [f32; 128] {
 
 fn candidate(s: &Setup, postponed: &HashSet<(PersonId, PersonId)>) -> Option<[PersonId; 2]> {
     s.cat
-        .same_person_candidate_in_roots(&s.roots(), postponed)
+        .same_person_candidate(
+            &s.cat.list_persons_in_roots(true, &s.roots()).unwrap(),
+            postponed,
+        )
         .unwrap()
         .map(|(keep, other)| [keep.id, other.id])
 }
 
 #[test]
 fn same_person_candidate_stays_in_the_similarity_window() {
-    // Too similar (0.6) or too different: neither is asked about.
-    let (s, _) = one_person_per_vector(&[
+    // Too different: not asked about.
+    let (s, _) = one_person_per_vector(&[unit_vector_128(0), at_similarity(0.30, 1)]);
+    assert_eq!(candidate(&s, &HashSet::new()), None);
+
+    // Above the grouping threshold still asks: centroids drift apart from earlier persons.
+    let (s, p) = one_person_per_vector(&[
         unit_vector_128(0),
         at_similarity(0.6, 1),
         unit_vector_128(2),
     ]);
-    assert_eq!(candidate(&s, &HashSet::new()), None);
+    assert_eq!(candidate(&s, &HashSet::new()), Some([p[0], p[1]]));
 
     // The most similar inside the window wins.
     let (mut s, p) = one_person_per_vector(&[

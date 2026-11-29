@@ -629,6 +629,7 @@ impl PhotosortApp {
             self.person_cards = views::persons::PersonCards::load(
                 cat,
                 &self.settings.library_roots,
+                &self.persons,
                 &self.persons_view,
                 !self.settings.hide_person_questions,
             );
@@ -2456,12 +2457,10 @@ impl PhotosortApp {
                         }
                     }
                     if let Some((a, b)) = outcome.not_same {
-                        match cat.mark_persons_not_same(a, b) {
-                            Ok(_) => catalog_mutated = true,
-                            Err(e) => {
-                                self.banner_error =
-                                    Some(format!("No se pudo guardar la respuesta: {e}"))
-                            }
+                        // One row changed: the person cards reload below, not the whole catalog.
+                        if let Err(e) = cat.mark_persons_not_same(a, b) {
+                            self.banner_error =
+                                Some(format!("No se pudo guardar la respuesta: {e}"));
                         }
                     }
                     if let Some(ids) = &outcome.merged_many {
@@ -2529,7 +2528,10 @@ impl PhotosortApp {
                     self.reload_entries();
                 } else if catalog_mutated {
                     self.reload_catalog();
-                } else if outcome.postponed.is_some() || outcome.hide_questions.is_some() {
+                } else if outcome.postponed.is_some()
+                    || outcome.not_same.is_some()
+                    || outcome.hide_questions.is_some()
+                {
                     self.reload_person_cards();
                 }
             }

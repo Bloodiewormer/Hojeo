@@ -425,22 +425,19 @@ impl Catalog {
         )
     }
 
-    /// A pair of visible persons under `roots` to ask the user whether they are the same one: for
-    /// the largest person that has one, the most similar other below the grouping threshold.
+    /// A pair of `persons` (largest first, as [`Catalog::list_persons_in_roots`] returns them) to
+    /// ask the user whether they are the same one: for the largest visible person that has one,
+    /// the most similar other visible one. Centroids above the grouping threshold count too: a
+    /// person's centroid can drift towards one created earlier, and nothing merges two persons.
     /// Leaves out pairs answered "no", `postponed` pairs (ordered as [`person_pair`]) and two
     /// different names, which the user already told apart. The first of the pair is the one to
     /// keep.
-    pub fn same_person_candidate_in_roots(
+    pub fn same_person_candidate(
         &self,
-        roots: &[PathBuf],
+        persons: &[Person],
         postponed: &HashSet<(PersonId, PersonId)>,
     ) -> Result<Option<(Person, Person)>, CatalogError> {
-        let mut persons = self.persons_in_roots(
-            roots,
-            "p.ignored = 0 AND p.hidden = 0",
-            1,
-            "photo_count DESC, p.id ASC",
-        )?;
+        let persons: Vec<&Person> = persons.iter().filter(|p| !p.hidden && !p.ignored).collect();
         let mut centroids = HashMap::new();
         let mut stmt = self
             .conn
@@ -469,7 +466,7 @@ impl Catalog {
                 let sim = cosine_similarity_128(centre, centroid);
                 let pair = person_pair(anchor.id, other.id);
                 if i != j
-                    && (SAME_PERSON_MIN_SIMILARITY..SFACE_SIMILARITY_THRESHOLD).contains(&sim)
+                    && sim >= SAME_PERSON_MIN_SIMILARITY
                     && best.is_none_or(|(_, s)| sim > s)
                     && !denied.contains(&pair)
                     && !postponed.contains(&pair)
@@ -484,8 +481,7 @@ impl Catalog {
             }
         }
         Ok(found.map(|(i, j)| {
-            let other = persons[j].clone();
-            let anchor = persons.swap_remove(i);
+            let (anchor, other) = (persons[i].clone(), persons[j].clone());
             if anchor.name.is_none() && other.name.is_some() {
                 (other, anchor)
             } else {
